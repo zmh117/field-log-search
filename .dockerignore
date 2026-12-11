@@ -1,0 +1,7 @@
+.venv
+.data
+.git
+.codex
+logs
+__pycache__
+.env

@@ -1,0 +1,6 @@
+{
+  "示例项目": {
+    "workshops": ["一车间", "二车间"],
+    "sources": { "示例模块": "file:///srv/svn/example/trunk" }
+  }
+}

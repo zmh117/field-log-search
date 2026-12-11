@@ -1,0 +1,5 @@
+schema: spec-driven
+
+context: |
+  变更提案、设计、规格和任务清单均使用简体中文编写。
+  保留 OpenSpec 模板要求的英文结构标题和 SHALL、MUST 等规范关键字。

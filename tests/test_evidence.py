@@ -1,0 +1,201 @@
+"""Regression tests for rotation, byte retention and stable references, without a search node."""
+
+import io
+import shutil
+import subprocess
+import tempfile
+import unittest
+import zipfile
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from app import archive, index, ledger, settings as s, source
+
+
+class EvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        patches = [
+            patch.object(s, "DATA", Path(self.temp.name)),
+            patch.object(index, "bulk", self.bulk),
+            patch.object(ledger, "add_membership"),
+            patch.object(index, "supersede", self.supersede),
+            patch.object(index, "request"),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        s.setup()
+        self.docs = {}
+        self.day = datetime(2026, 9, 1, 13, tzinfo=s.ZONE)
+        self.row = dict(
+            project="p",
+            shop="甲",
+            path="c_run_A@node_0.log",
+            source_hint="",
+            batch="b",
+            tags="[]",
+        )
+
+    def bulk(self, ops):
+        for _, key, doc in ops:
+            self.docs[key] = doc
+
+    def supersede(self, gen, start, seq):
+        for doc in self.docs.values():
+            if doc["gen"] == gen and doc["record_start"] == start:
+                doc["retired"] = seq
+
+    def put(self, data, day, **kwargs):
+        path = s.DATA / "stage"
+        path.write_bytes(data)
+        with s.database() as db:
+            return ledger.ingest(
+                db, self.row | kwargs, path, self.day + timedelta(days=day), day + 1
+            )
+
+    def visible(self, day):
+        ms = index.instant((self.day + timedelta(days=day)).timestamp())
+        return [
+            d
+            for d in self.docs.values()
+            if d["retired"] == index.FOREVER and d["valid_from"] <= ms < d["expires"]
+        ]
+
+    def test_append_across_midnight_then_rotate(self):
+        a = b"[2026-09-01 10:01:00.123 tid=-12] [INFO] first\nold data"
+        b = b" and new bytes\n[2026-09-02 11:00:00.000 tid=1] [INFO] next\n"
+        old, _, _ = self.put(a, 0)
+        new, kind, _ = self.put(a + b, 1)
+        self.assertEqual(kind, "追加")
+        self.assertEqual(self.put(a, 5)[:2], (old, "重复"))
+        self.assertEqual(ledger.read_raw(old, at=self.day)["text"], a.decode())
+        self.assertEqual(
+            ledger.read_raw(new, at=self.day + timedelta(days=2))["text"],
+            (a + b).decode(),
+        )
+        rotated, kind, _ = self.put(
+            b"[2026-09-04 11:00:00.000 tid=1] [INFO] replacement\n", 3
+        )
+        self.assertNotEqual(old, rotated)
+        self.assertEqual(kind, "新分卷")
+        self.assertEqual(len(self.visible(89)), 3)
+        t = self.day + timedelta(days=90)
+        ledger.cleanup(t)
+        with self.assertRaises(LookupError):
+            ledger.read_raw(old, at=t)
+        self.assertEqual(ledger.read_raw(new, 2, at=t)["text"], b.decode())
+        self.assertFalse(any("old data" in str(d["message"]) for d in self.visible(90)))
+        self.assertTrue(any("new bytes" in str(d["message"]) for d in self.visible(90)))
+
+    def test_paging_long_multibyte_line(self):
+        text = "立刻定位中文证据" * 10 + "\n下一行\n"
+        version, _, _ = self.put(text.encode(), 0)
+        chunks = []
+        cursor = {"line": 1}
+        with patch.object(s, "READ_BYTES", 17):
+            while cursor:
+                result = ledger.read_raw(version, at=self.day, **cursor)
+                chunks.append(result["text"])
+                cursor = result["next"]
+        self.assertEqual("".join(chunks), text)
+
+    def test_distinct_sources_and_truncation(self):
+        a = self.put(b"alpha\nbeta\n", 0)[0]
+        b = self.put(b"beta\n", 1)
+        self.assertNotEqual(a, b[0])
+        self.assertIn("重叠", b[2])
+        self.assertNotEqual(a, self.put(b"alpha\nbeta\n", 0, shop="乙")[0])
+
+    def test_archive_limits_and_chinese_names(self):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as z:
+            z.writestr("甲/现场.log", "文本".encode("gbk"))
+        uploads = [
+            SimpleNamespace(filename="样本.zip", file=data),
+            SimpleNamespace(filename="坏.zip", file=io.BytesIO(b"!")),
+        ]
+        bid = archive.preview(uploads, next(iter(s.projects())))
+        with s.database() as db:
+            rows = list(
+                db.execute(
+                    "select path,status from files where batch=? order by rowid", (bid,)
+                )
+            )
+        self.assertEqual(
+            [tuple(r) for r in rows],
+            [("甲/现场.log", "preview"), ("坏.zip", "rejected")],
+        )
+        self.assertEqual(ledger.decode("稀有文本".encode("gbk"))[0], "稀有文本")
+
+    def test_fixture_counts(self):
+        paths = sorted((s.ROOT / "logs").glob("*.log"))
+        if len(paths) != 4:
+            self.skipTest("现场样本目录未挂载")
+        counts = []
+        negatives = 0
+        for p in paths:
+            n = last = 0
+            with p.open("rb") as f:
+                for _, _, last, m, _ in ledger.records(f):
+                    n += 1
+                    negatives += int(m[2].startswith(b"-"))
+            counts.append((n, last))
+        self.assertEqual(
+            counts, [(10956, 141078), (11366, 142346), (18965, 149166), (9002, 115755)]
+        )
+        self.assertEqual(negatives, 1202)
+
+
+@unittest.skipUnless(shutil.which("svnadmin") and shutil.which("rg"), "需要 SVN 与 rg")
+class CodeTests(unittest.TestCase):
+    def test_simultaneous_revisions(self):
+        import concurrent.futures
+
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(s, "DATA", Path(folder) / "data"),
+        ):
+            root = Path(folder)
+            s.setup()
+            repo = root / "repo"
+            subprocess.run(["svnadmin", "create", repo], check=True)
+            url = repo.as_uri()
+            wc = root / "wc"
+            subprocess.run(["svn", "checkout", "-q", url, wc], check=True)
+            file = wc / "Demo.cpp"
+            file.write_text("old_field\n")
+            subprocess.run(["svn", "add", "-q", file], check=True)
+            subprocess.run(["svn", "commit", "-q", "-m", "v1", wc], check=True)
+            file.write_text("new_field\n")
+            subprocess.run(["svn", "commit", "-q", "-m", "v2", wc], check=True)
+            with patch.object(
+                s, "projects", return_value={"p": {"sources": {"mod": url}}}
+            ):
+                offline = repo.rename(root / "offline")
+                with self.assertRaisesRegex(ValueError, "指定 SVN 修订无法取得"):
+                    source.search_code("p", "2", "field")
+                offline.rename(repo)
+                with concurrent.futures.ThreadPoolExecutor() as pool:
+                    hits = list(
+                        pool.map(
+                            lambda r: source.search_code("p", r, "field"), ["1", "2"]
+                        )
+                    )
+                self.assertEqual(
+                    [h["hits"][0]["text"] for h in hits], ["old_field", "new_field"]
+                )
+                self.assertEqual(
+                    source.read_code("p", "1", "Demo.cpp")["lines"][0]["text"],
+                    "old_field",
+                )
+                for rev in ("", "300"):
+                    with self.assertRaises(ValueError):
+                        source.search_code("p", rev, "field")
+
+
+if __name__ == "__main__":
+    unittest.main()

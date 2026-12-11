@@ -1,0 +1,6 @@
+{
+  "translations": [
+    "../src/translations/zh-CN.json",
+    "zh-CN.json"
+  ]
+}

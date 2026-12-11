@@ -1,0 +1,75 @@
+import json
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, time, timedelta
+from pathlib import Path
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA = Path(os.getenv("FIELD_DATA", ROOT / ".data"))
+CONFIG = Path(os.getenv("PROJECT_CONFIG", ROOT / "config/projects.json"))
+ZONE = ZoneInfo(os.getenv("FIELD_TZ", "Asia/Shanghai"))
+KEEP = int(os.getenv("RETENTION_DAYS", "90"))
+READ_BYTES = int(os.getenv("READ_BYTES", "16384"))
+MAX_FILE = int(os.getenv("MAX_FILE_BYTES", str(256 * 1024**2)))
+MAX_BATCH = int(os.getenv("MAX_BATCH_BYTES", str(2 * 1024**3)))
+MAX_FILES = int(os.getenv("MAX_BATCH_FILES", "2000"))
+MAX_ARCHIVE_DEPTH = int(os.getenv("MAX_ARCHIVE_DEPTH", "5"))
+
+
+def projects():
+    return json.loads(CONFIG.read_text())
+
+
+def uid():
+    return uuid4().hex
+
+
+def now():
+    return datetime.now(ZONE)
+
+
+def deadline(at):
+    return datetime.combine(
+        at.astimezone(ZONE).date() + timedelta(days=KEEP), time.min, ZONE
+    ).timestamp()
+
+
+@contextmanager
+def database():
+    db = sqlite3.connect(DATA / "ledger.sqlite", timeout=60)
+    db.row_factory = sqlite3.Row
+    try:
+        with db:
+            yield db
+    finally:
+        db.close()
+
+
+def setup():
+    for folder in ("incoming", "pieces", "svn", "svn-auth"):
+        (DATA / folder).mkdir(parents=True, exist_ok=True)
+    with database() as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.executescript("""
+          CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, project TEXT, created REAL);
+          CREATE TABLE IF NOT EXISTS files(
+            id TEXT PRIMARY KEY, batch TEXT, path TEXT, shop TEXT DEFAULT '', tags TEXT DEFAULT '[]',
+            source_hint TEXT DEFAULT '', status TEXT, error TEXT DEFAULT '', note TEXT DEFAULT '',
+            size INTEGER DEFAULT 0, version TEXT, kind TEXT DEFAULT '', created REAL);
+          CREATE INDEX IF NOT EXISTS files_batch ON files(batch);
+          CREATE INDEX IF NOT EXISTS files_status ON files(status);
+          CREATE TABLE IF NOT EXISTS versions(
+            id TEXT PRIMARY KEY, origin TEXT, gen TEXT, size INTEGER, digest TEXT, lines INTEGER,
+            created REAL, UNIQUE(origin,digest));
+          CREATE INDEX IF NOT EXISTS versions_origin ON versions(origin,size);
+          CREATE TABLE IF NOT EXISTS pieces(
+            gen TEXT, start INTEGER, stop INTEGER, line INTEGER, expiry REAL, id TEXT PRIMARY KEY);
+          CREATE INDEX IF NOT EXISTS pieces_gen ON pieces(gen,start);
+          CREATE TABLE IF NOT EXISTS anchors(gen TEXT, line INTEGER, pos INTEGER, PRIMARY KEY(gen,line));
+          CREATE TABLE IF NOT EXISTS publication(id INTEGER PRIMARY KEY CHECK(id=1), committed INTEGER,
+            published INTEGER, preparing INTEGER);
+          INSERT OR IGNORE INTO publication VALUES(1,0,0,0);
+        """)
