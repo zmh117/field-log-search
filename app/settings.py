@@ -65,10 +65,12 @@ def setup():
             size INTEGER DEFAULT 0, version TEXT, kind TEXT DEFAULT '', created REAL);
           CREATE INDEX IF NOT EXISTS files_batch ON files(batch);
           CREATE INDEX IF NOT EXISTS files_status ON files(status);
+          CREATE INDEX IF NOT EXISTS files_version ON files(version);
           CREATE TABLE IF NOT EXISTS versions(
             id TEXT PRIMARY KEY, origin TEXT, gen TEXT, size INTEGER, digest TEXT, lines INTEGER,
             created REAL, UNIQUE(origin,digest));
           CREATE INDEX IF NOT EXISTS versions_origin ON versions(origin,size);
+          CREATE INDEX IF NOT EXISTS versions_gen ON versions(gen);
           CREATE TABLE IF NOT EXISTS pieces(
             gen TEXT, start INTEGER, stop INTEGER, line INTEGER, expiry REAL, id TEXT PRIMARY KEY);
           CREATE INDEX IF NOT EXISTS pieces_gen ON pieces(gen,start);

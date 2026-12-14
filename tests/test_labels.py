@@ -49,10 +49,10 @@ class SharedLabels(unittest.TestCase):
             db = sqlite3.connect(s.DATA / "ledger.sqlite")
             with db:
                 db.execute(
-                    "CREATE TABLE files(id TEXT, batch TEXT, status TEXT, shop TEXT)"
+                    "CREATE TABLE files(id TEXT, batch TEXT, status TEXT, shop TEXT, version TEXT)"
                 )
                 db.execute(
-                    "INSERT INTO files VALUES('old', 'archive', 'done', '现场旧车间')"
+                    "INSERT INTO files VALUES('old', 'archive', 'done', '现场旧车间', 'v1')"
                 )
             db.close()
             s.setup()

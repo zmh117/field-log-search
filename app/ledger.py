@@ -75,6 +75,79 @@ def describe(path, candidates):
     return size, h.hexdigest(), prefix
 
 
+def delivery(row):
+    return {"batch": row["batch"], "tags": json.loads(row["tags"])}
+
+
+def previous_deliveries(db, gen):
+    return [
+        (r["size"], delivery(r))
+        for r in db.execute(
+            """SELECT f.batch,f.tags,MAX(v.size) AS size FROM versions v JOIN files f ON f.version=v.id
+           WHERE v.gen=? AND f.status='done' GROUP BY f.batch,f.tags ORDER BY MIN(f.rowid)""",
+            (gen,),
+        )
+    ]
+
+
+def restore_deliveries():
+    """Recover pre-upgrade associations from file snapshots, never a tags × batches product."""
+    missing = {
+        "bool": {
+            "filter": [
+                {"term": {"retired": index.FOREVER}},
+                {"range": {"expires": {"gt": "now"}}},
+            ],
+            "must_not": [
+                {"nested": {"path": "deliveries", "query": {"match_all": {}}}}
+            ],
+        }
+    }
+    while True:
+        found = index.request(
+            "POST",
+            f"/{index.INDEX}/_search",
+            json={
+                "size": 0,
+                "query": missing,
+                "aggs": {"gens": {"terms": {"field": "gen", "size": 32}}},
+            },
+        )["aggregations"]["gens"]["buckets"]
+        if not found:
+            return
+        groups = {}
+        with s.database() as db:
+            for bucket in found:
+                gen = bucket["key"]
+                groups[gen] = [
+                    {"size": size, "delivery": d}
+                    for size, d in previous_deliveries(db, gen)
+                ]
+                if not groups[gen]:
+                    raise RuntimeError(
+                        "缺少原始批次归属，请检查索引和账本是否来自同一份备份"
+                    )
+        script = """
+          def items = [];
+          for (def entry : params.groups[ctx._source.gen]) {
+            if (entry.size > ctx._source.offset) {items.add(entry.delivery);}
+          }
+          if (items.isEmpty()) {throw new IllegalStateException('missing delivery');}
+          ctx._source.deliveries = items;
+        """
+        index.request(
+            "POST",
+            f"/{index.INDEX}/_update_by_query?refresh=true&max_docs=20000",
+            timeout=300,
+            json={
+                "query": {
+                    "bool": {"filter": [missing, {"terms": {"gen": list(groups)}}]}
+                },
+                "script": {"source": script, "params": {"groups": groups}},
+            },
+        )
+
+
 def add_membership(gen, size, row, seq):
     # Add membership only to records present in this delivery.
     query = {
@@ -83,19 +156,28 @@ def add_membership(gen, size, row, seq):
                 {"term": {"gen": gen}},
                 {"range": {"offset": {"lt": size}}},
                 {"range": {"introduced": {"lt": seq}}},
+                {"term": {"retired": index.FOREVER}},
+                {"range": {"expires": {"gt": "now"}}},
             ]
         }
     }
-    params = {"batch": row["batch"], "tags": json.loads(row["tags"])}
-    script = """if (!ctx._source.batches.contains(params.batch)) {ctx._source.batches.add(params.batch);}
-              for (def t : params.tags) {if (!ctx._source.tags.contains(t)) {ctx._source.tags.add(t);}}"""
-    res = index.request(
+    script = """
+        def d = params.delivery;
+        if (ctx._source.deliveries != null) {
+          if (ctx._source.deliveries.contains(d)) {ctx.op = 'noop'; return;}
+          ctx._source.deliveries.add(d);
+        }
+        if (!ctx._source.batches.contains(d.batch)) {ctx._source.batches.add(d.batch);}
+        for (def t : d.tags) {if (!ctx._source.tags.contains(t)) {ctx._source.tags.add(t);}}
+    """
+    index.request(
         "POST",
         f"/{index.INDEX}/_update_by_query?refresh=true",
-        json={"query": query, "script": {"source": script, "params": params}},
+        json={
+            "query": query,
+            "script": {"source": script, "params": {"delivery": delivery(row)}},
+        },
     )
-    if res.get("failures"):
-        raise RuntimeError("未完成批次与标签关联")
 
 
 def ingest(db, row, path, at, seq=1):
@@ -150,13 +232,8 @@ def ingest(db, row, path, at, seq=1):
         existing.append(piece)
     last_line = 0
     warnings = set()
-    old_files = list(
-        db.execute(
-            """SELECT f.batch,f.tags,v.size FROM files f JOIN versions v ON f.version=v.id
-                                  WHERE v.gen=? AND f.status='done'""",
-            (gen,),
-        )
-    )
+    old_files = previous_deliveries(db, gen) if parent else []
+    current = delivery(row)
 
     starts = [p["start"] for p in existing]
 
@@ -197,12 +274,9 @@ def ingest(db, row, path, at, seq=1):
                             warnings.add("部分字节无法正常解码")
                         firstline = line + data[: cut - start].count(b"\n")
                         src = SRC.search(body[-1024:])
-                        batches = {row["batch"]}
-                        tags = set(json.loads(row["tags"]))
-                        for old in old_files:
-                            if old["size"] > cut:
-                                batches.add(old["batch"])
-                                tags.update(json.loads(old["tags"]))
+                        deliveries = [
+                            d for stop, d in old_files if stop > cut and d != current
+                        ] + [current]
                         doc = {
                             "project": row["project"],
                             "shop": row["shop"],
@@ -222,8 +296,9 @@ def ingest(db, row, path, at, seq=1):
                             "event_time": stamp,
                             "tid": head[2].decode() if head else "",
                             "level": head[3].decode() if head else "",
-                            "batches": sorted(batches),
-                            "tags": sorted(tags),
+                            "batches": sorted({d["batch"] for d in deliveries}),
+                            "tags": sorted({t for d in deliveries for t in d["tags"]}),
+                            "deliveries": deliveries,
                             "message": index.parts(body),
                             "preview": body[:300],
                             "valid_from": index.instant(valid_from),
@@ -299,7 +374,7 @@ def work_one():
     return True
 
 
-def read_raw(version, line=1, count=20, offset=None, at=None):
+def read_raw(version, line=1, count=20, offset=None, at=None, *, byte_limit=None):
     if line < 1 or count < 1 or offset is not None and offset < 0:
         raise ValueError("行号或偏移量无效")
     at = (at or s.now()).timestamp()
@@ -328,6 +403,7 @@ def read_raw(version, line=1, count=20, offset=None, at=None):
     if offset is not None:
         base_line, base_pos = line, offset
     limit_line = line + min(count, 200)
+    budget = min(byte_limit or s.READ_BYTES, s.READ_BYTES)
     n = base_line
     for p in live:
         pos = max(p["start"], base_pos)
@@ -338,12 +414,10 @@ def read_raw(version, line=1, count=20, offset=None, at=None):
         with (s.DATA / "pieces" / p["id"]).open("rb") as f:
             f.seek(pos - p["start"])
             while pos < p["stop"]:
-                if n >= limit_line or len(result) >= s.READ_BYTES:
+                if n >= limit_line or len(result) >= budget:
                     next_pos = pos
                     break
-                chunk = f.readline(
-                    min(65536, p["stop"] - pos, s.READ_BYTES - len(result))
-                )
+                chunk = f.readline(min(65536, p["stop"] - pos, budget - len(result)))
                 if not chunk:
                     break
                 if n >= line:
@@ -398,3 +472,142 @@ def cleanup(at=None):
         "/" + index.INDEX + "/_delete_by_query?conflicts=proceed&refresh=true",
         json={"query": {"range": {"expires": {"lte": index.instant(stamp)}}}},
     )
+
+
+def batch_page(db, before, limit, project="", match="", file_args=()):
+    """Select the page first, then count all its files, including nonmatching ones."""
+    conditions = []
+    args = []
+    if project:
+        conditions.append("b.project=?")
+        args.append(project)
+    if before:
+        conditions.append(
+            "(b.created,b.id)<(SELECT created,id FROM batches WHERE id=?)"
+        )
+        args.append(before)
+    if match:
+        conditions.append(
+            f"EXISTS (SELECT 1 FROM files f WHERE f.batch=b.id AND {match})"
+        )
+    where = "WHERE " + " AND ".join(conditions) if conditions else ""
+    rows = db.execute(
+        f"""SELECT b.*, count(f.id) files, SUM(f.status='done') done,
+                 SUM(f.status IN ('failed','rejected')) failed,
+                 SUM(f.status='preview') pending
+          FROM (SELECT * FROM batches b {where} ORDER BY created DESC, id DESC LIMIT ?) b
+          LEFT JOIN files f ON f.batch=b.id
+          GROUP BY b.id ORDER BY b.created DESC, b.id DESC""",
+        (*args, *file_args, limit),
+    )
+    return [dict(r) for r in rows]
+
+
+def list_batches(project="", shop="", tags=None, before="", limit=10):
+    """Return compact samples of actual assignments, including deleted choices."""
+    limit = max(1, min(25, limit))
+    clauses = []
+    file_args = []
+    if shop:
+        clauses.append("f.shop=?")
+        file_args.append(shop)
+    for tag in index.requested_tags({"tags": tags or []}):
+        clauses.append("EXISTS (SELECT 1 FROM json_each(f.tags) WHERE value=?)")
+        file_args.append(tag)
+    match = " AND ".join(clauses)
+    rows = []
+    used = 0
+    with s.database() as db:
+        db.execute("BEGIN")
+        pages = batch_page(db, before, limit + 1, project, match, file_args)
+        for batch in pages[:limit]:
+            samples = db.execute(
+                f"""SELECT f.shop,f.tags,count(*) AS files
+               FROM files f WHERE f.batch=? AND {match or "1"}
+               GROUP BY f.shop,f.tags ORDER BY files DESC,f.shop,f.tags LIMIT 4""",
+                (batch["id"], *file_args),
+            ).fetchall()
+            row = {
+                **batch,
+                "created": s.datetime.fromtimestamp(batch["created"], s.ZONE).isoformat(
+                    timespec="seconds"
+                ),
+                "assignments": [
+                    {
+                        "shop": r["shop"],
+                        "tags": json.loads(r["tags"]),
+                        "files": r["files"],
+                    }
+                    for r in samples[:3]
+                ],
+                "more_assignments": len(samples) > 3,
+            }
+            used += len(json.dumps(row, ensure_ascii=False).encode())
+            if rows and used > 20000:
+                break
+            rows.append(row)
+    return {
+        "batches": rows,
+        "next": rows[-1]["id"] if rows and len(pages) > len(rows) else None,
+    }
+
+
+def context(version, line, before=3, after=3):
+    """Resolve physical line to a logical record in precisely this version."""
+    if line < 1 or not 0 <= before <= 10 or not 0 <= after <= 10:
+        raise ValueError("行号从 1 开始，前后各可读 0 至 10 条记录")
+    at = s.now()
+    with s.database() as db:
+        v = db.execute("SELECT * FROM versions WHERE id=?", (version,)).fetchone()
+        if not v or line > v["lines"]:
+            raise ValueError("分卷版本或行号不存在")
+        live = db.execute(
+            """SELECT line FROM pieces WHERE gen=? AND start<? AND expiry>?
+          ORDER BY start LIMIT 1""",
+            (v["gen"], v["size"], at.timestamp()),
+        ).fetchone()
+        if not live or line < live["line"]:
+            raise LookupError("请求的原文范围已过期")
+        first = live["line"]
+        starts = [
+            r[0]
+            for r in db.execute(
+                """SELECT line FROM anchors
+          WHERE gen=? AND line BETWEEN ? AND ? AND pos<? ORDER BY line DESC LIMIT ?""",
+                (v["gen"], first, line, v["size"], before + 1),
+            )
+        ][::-1]
+        # An expired prefix can leave a continuation without its original header.
+        if len(starts) <= before and (not starts or starts[0] > first):
+            starts.insert(0, first)
+        focus = starts[-1]
+        following = [
+            r[0]
+            for r in db.execute(
+                """SELECT line FROM anchors
+          WHERE gen=? AND line>? AND pos<? ORDER BY line LIMIT ?""",
+                (v["gen"], line, v["size"], after + 1),
+            )
+        ]
+        starts.extend(following[:after])
+        starts.append(following[after] if len(following) > after else v["lines"] + 1)
+    records = []
+    for start, end in zip(starts, starts[1:]):
+        part = read_raw(
+            version,
+            start,
+            end - start,
+            at=at,
+            byte_limit=900 if start == focus else 480,
+        )
+        records.append(
+            {
+                "line": start,
+                "last_line": end - 1,
+                "focus": start == focus,
+                "evidence": f"{version}/{start}",
+                "preview": part["text"],
+                "truncated": bool(part["next"] and part["next"]["line"] < end),
+            }
+        )
+    return {"version": version, "line": line, "records": records}

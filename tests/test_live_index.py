@@ -43,15 +43,13 @@ class IndexIntegration(unittest.TestCase):
         self.project = next(iter(s.projects()))
         self.shop = "集成测试车间"
 
-    def stage(self, data, shop=None):
-        upload = SimpleNamespace(
-            filename="c_run_TEST@instance-A_0.log", file=io.BytesIO(data)
-        )
+    def stage(self, data, shop=None, *, tags=None, name="c_run_TEST@instance-A_0.log"):
+        upload = SimpleNamespace(filename=name, file=io.BytesIO(data))
         bid = archive.preview([upload], self.project)
         with s.database() as db:
             db.execute(
                 "UPDATE files SET shop=?,tags=?,status='queued' WHERE batch=?",
-                (shop or self.shop, json.dumps(["验收"]), bid),
+                (shop or self.shop, json.dumps(tags or ["验收"]), bid),
             )
         return bid
 
@@ -60,6 +58,135 @@ class IndexIntegration(unittest.TestCase):
             return dict(
                 db.execute("SELECT * FROM files WHERE batch=?", (bid,)).fetchone()
             )
+
+    def test_repeated_file_keeps_tag_sets_separate_even_after_upgrade(self):
+        data = b"same content\n"
+        labels = ["环境=生产", "基地=深圳", "共同", "组.别=甲"]
+        first = self.stage(data, tags=labels)
+        second = self.stage(data, tags=["环境=测试", "基地=东莞", "共同", "组X别=乙"])
+        for bid in (first, second):
+            self.assertTrue(ledger.work_one())
+            self.assertEqual(self.status(bid)["status"], "done")
+        mixed = ["环境=生产", "基地=东莞"]
+        self.assertFalse(ledger.list_batches(tags=mixed)["batches"])
+        page = ledger.list_batches(limit=1)
+        following = ledger.list_batches(before=page["next"], limit=1)
+        self.assertEqual(
+            {page["batches"][0]["id"], following["batches"][0]["id"]}, {first, second}
+        )
+        self.assertIsNone(following["next"])
+        self.assertEqual(
+            ledger.list_batches(shop=self.shop, tags=labels)["batches"][0]["id"], first
+        )
+
+        def check():
+            self.assertEqual(index.search(filters={"tags": mixed})["total"], 0)
+            self.assertEqual(
+                index.overview(filters={"tags": "环境=生产", "batches": second})[
+                    "total"
+                ],
+                0,
+            )
+            (hit,) = index.search(filters={"tags": "环境=生产"})["hits"]
+            self.assertEqual((hit["batch_id"], hit["tags"]), (first, labels))
+            self.assertEqual(
+                index.aggregate("tag:基地", filters={"tags": "环境=生产"})["groups"],
+                [{"key": "基地=深圳", "count": 1}],
+            )
+            self.assertEqual(
+                index.aggregate("tag:组.别")["groups"],
+                [{"key": "组.别=甲", "count": 1}],
+            )
+            self.assertEqual(
+                index.aggregate("batches", filters={"tags": "基地=东莞"})["groups"],
+                [{"key": second, "count": 1}],
+            )
+            self.assertEqual(
+                {g["count"] for g in index.aggregate("tags")["groups"]}, {1}
+            )
+
+        check()
+        index.request(
+            "POST",
+            f"/{index.INDEX}/_update_by_query?refresh=true",
+            json={"script": {"source": "ctx._source.remove('deliveries')"}},
+        )
+        ledger.restore_deliveries()
+        ledger.restore_deliveries()
+        check()
+
+    def test_files_in_one_upload_cannot_combine_their_tags(self):
+        files = [
+            SimpleNamespace(filename="c_db_TEST@same_0.log", file=io.BytesIO(b"one\n"))
+            for _ in range(2)
+        ]
+        bid = archive.preview(files, self.project)
+        with s.database() as db:
+            rows = db.execute("SELECT id FROM files WHERE batch=?", (bid,)).fetchall()
+            self.assertEqual(len(rows), 2)
+            for row, tag in zip(rows, ["环境=生产", "基地=东莞"]):
+                db.execute(
+                    "UPDATE files SET shop=?,tags=?,status='queued' WHERE id=?",
+                    (self.shop, json.dumps([tag]), row["id"]),
+                )
+        self.assertTrue(ledger.work_one())
+        self.assertTrue(ledger.work_one())
+        mixed = ["环境=生产", "基地=东莞"]
+        self.assertEqual(index.search(filters={"batches": bid})["total"], 1)
+        self.assertFalse(ledger.list_batches(tags=mixed)["batches"])
+        self.assertEqual(
+            index.search(filters={"batches": bid, "tags": mixed})["total"], 0
+        )
+        self.assertFalse(
+            index.aggregate("tag:基地", filters={"tags": mixed[0]})["groups"]
+        )
+
+    def test_overview_timeline_and_context(self):
+        first = self.stage(
+            b"untimed\n[2026-01-01 08:00:00 tid=1] [ERROR] Duplicate entry timeout\n"
+            b"stack frame\n[2026-01-01 08:00:02 tid=2] [INFO] ok\n"
+        )
+        self.stage(
+            b"[2026-01-01 08:00:01 tid=3] [FATAL] timeout\n"
+            b"[2026-01-01 08:00:02 tid=3] [ERROR] unknown\n",
+            name="c_db_TEST@instance-B_0.log",
+        )
+        for _ in range(2):
+            self.assertTrue(ledger.work_one())
+        info = index.overview()
+        self.assertEqual(
+            (info["total"], info["errors"], info["without_time"]), (5, 3, 1)
+        )
+        self.assertEqual(info["first_event"], "2026-01-01T08:00:00.000+08:00")
+        self.assertEqual(info["last_event"], "2026-01-01T08:00:02.000+08:00")
+        self.assertTrue(index.aggregate("process", limit=1)["truncated"])
+        groups = index.aggregate("error_type")
+        self.assertEqual(groups["total"], 3)
+        self.assertEqual(
+            {g["key"]: g["count"] for g in groups["groups"]},
+            {"唯一键冲突": 1, "超时": 1, "未分类": 1},
+        )
+        filters = {"process": ["run", "db"], "tags": "验收"}
+        one = index.search(filters=filters, timeline=True, limit=2)
+        self.assertEqual(one["total"], 4)
+        self.assertEqual([h["process"] for h in one["hits"]], ["run", "db"])
+        two = index.search(filters=filters, timeline=True, after=one["next"], limit=2)
+        self.assertIsNone(two["next"])
+        self.assertEqual(len({h["evidence"] for h in one["hits"] + two["hits"]}), 4)
+        self.assertEqual(
+            index.overview(["timeout"], filters, since="2026-01-01T08:00:01+08:00")[
+                "total"
+            ],
+            1,
+        )
+        version = self.status(first)["version"]
+        rows = ledger.context(version, 3)["records"]
+        self.assertEqual(
+            [(r["line"], r["last_line"], r["focus"]) for r in rows],
+            [(1, 1, False), (2, 3, True), (4, 4, False)],
+        )
+        self.assertIn("stack frame", rows[1]["preview"])
+        self.assertEqual(ledger.context(version, 3, 0, 0)["records"], [rows[1]])
 
     def test_nested_upload_through_http_and_duplicate_delivery(self):
         from fastapi.testclient import TestClient

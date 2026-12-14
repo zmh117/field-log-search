@@ -81,6 +81,12 @@ class EvidenceTests(unittest.TestCase):
             b"[2026-09-04 11:00:00.000 tid=1] [INFO] replacement\n", 3
         )
         self.assertNotEqual(old, rotated)
+        with patch.object(s, "now", return_value=self.day + timedelta(days=5)):
+            (original,) = ledger.context(old, 2)["records"]
+            self.assertEqual(original["preview"], a.decode())
+            self.assertEqual(original["last_line"], 2)
+            with self.assertRaises(ValueError):
+                ledger.context(old, 3)
         self.assertEqual(kind, "新分卷")
         self.assertEqual(len(self.visible(89)), 3)
         t = self.day + timedelta(days=90)
@@ -88,6 +94,14 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaises(LookupError):
             ledger.read_raw(old, at=t)
         self.assertEqual(ledger.read_raw(new, 2, at=t)["text"], b.decode())
+        with patch.object(s, "now", return_value=t):
+            with self.assertRaises(LookupError):
+                ledger.context(old, 2)
+            with self.assertRaises(LookupError):
+                ledger.context(new, 1)
+            tail = ledger.context(new, 2, 0, 1)["records"]
+            self.assertEqual("".join(r["preview"] for r in tail), b.decode())
+            self.assertTrue(tail[0]["focus"])
         self.assertFalse(any("old data" in str(d["message"]) for d in self.visible(90)))
         self.assertTrue(any("new bytes" in str(d["message"]) for d in self.visible(90)))
 
@@ -102,6 +116,17 @@ class EvidenceTests(unittest.TestCase):
                 chunks.append(result["text"])
                 cursor = result["next"]
         self.assertEqual("".join(chunks), text)
+
+    def test_context_marks_large_records_and_limits_neighbors(self):
+        text = "[2026-09-01 10:01:00 tid=2] [INFO] " + "仓库" * 500 + "\n"
+        version, _, _ = self.put(text.encode(), 0)
+        with patch.object(s, "now", return_value=self.day):
+            (row,) = ledger.context(version, 1)["records"]
+            self.assertTrue(row["truncated"])
+            self.assertTrue(text.startswith(row["preview"]))
+            self.assertLessEqual(len(row["preview"].encode()), 900)
+            with self.assertRaises(ValueError):
+                ledger.context(version, 1, before=11)
 
     def test_distinct_sources_and_truncation(self):
         a = self.put(b"alpha\nbeta\n", 0)[0]

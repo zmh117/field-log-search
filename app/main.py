@@ -22,25 +22,107 @@ mcp = FastMCP(
     stateless_http=True,
     json_response=True,
     streamable_http_path="/",
-    instructions="先用 search_logs 获取短片段；read_log 按指定分卷版本回读原文。代码查询要求 SVN 修订号。",
+    instructions=(
+        "先用 list_import_batches、list_labels 确认范围，调用 get_log_overview 看时间和错误分布。"
+        "aggregate_logs 分组统计，search_logs 定位，get_log_timeline 串联进程，"
+        "get_log_context 查看相邻记录，read_log 按版本回读原文。代码查询要求 SVN 修订号。"
+        "检索筛选字段 project/shop/tags/batches/process/instance/file/level/tid/source_path。"
+        "车间用 shop，批次编号用 batches，process 列表取任一。tags 列表要求同一次文件交付全部匹配。"
+        "如用官方 SearchIndexTool 组合筛选批次与标签，须在同一个 nested 查询下匹配 deliveries.batch 和 deliveries.tags。"
+    ),
 )
 log = logging.getLogger("uvicorn.error")
+Filters = dict[str, str | list[str]]
 
 
 @mcp.tool()
 async def search_logs(
     terms: list[str],
-    filters: dict[str, str | list[str]] | None = None,
+    filters: Filters | None = None,
     limit: int = 15,
     after: list | None = None,
     since: str | None = None,
     until: str | None = None,
 ) -> dict:
-    """查字面关键词（任一命中）。筛选字段有 project/shop/tags/batches/process/instance/file/level。
-    shop 传车间名，tags 可传单个标签或全部须匹配的列表，如 ["环境=生产", "基地=深圳"]。
+    """查字面关键词（任一命中），空数组只筛选。shop 传车间名，tags 传字符串或列表，如 ["环境=生产","基地=深圳"]。
+    每条结果展示一份匹配交付的 batch_id 和 tags。next 传给 after 翻页。
     """
     return await asyncio.to_thread(
         index.search, terms, filters, limit, after, since, until
+    )
+
+
+@mcp.tool()
+async def list_import_batches(
+    project: str = "",
+    shop: str = "",
+    tags: list[str] | str | None = None,
+    before: str = "",
+    limit: int = 10,
+) -> dict:
+    """按上传时间倒序列批次、整批进度和每批最多三组匹配的标签样例。筛选项须同一文件满足。
+    next 传给 before。批次历史包含待确认、失败及原文已过期的批次，实时可查数量用 get_log_overview。
+    """
+    return await asyncio.to_thread(
+        ledger.list_batches, project, shop, tags, before, limit
+    )
+
+
+@mcp.tool()
+async def get_log_overview(
+    filters: Filters | None = None,
+    terms: list[str] | None = None,
+    since: str | None = None,
+    until: str | None = None,
+) -> dict:
+    """按 search_logs 条件统计可查记录数、正文时间范围、无时间记录、级别和前十进程。
+    errors 统计 ERROR、FATAL、CRITICAL。时间范围传带时区的 ISO 8601。不会返回日志正文。
+    """
+    return await asyncio.to_thread(index.overview, terms or [], filters, since, until)
+
+
+@mcp.tool()
+async def aggregate_logs(
+    group_by: str,
+    filters: Filters | None = None,
+    terms: list[str] | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    limit: int = 10,
+) -> dict:
+    """按 search_logs 条件分组，最多 25 组。车间用 shop。支持 project/process/instance/level/tid/file/source_path/batches/tags 或 tag:环境 等标签名。
+    error_type 仅对错误级别按正文关键词粗分唯一键冲突、死锁、超时、连接异常、未分类，不能视为根因。
+    每组按不同日志记录计数，同一记录可属于多个标签或批次。
+    """
+    return await asyncio.to_thread(
+        index.aggregate, group_by, terms or [], filters, since, until, limit
+    )
+
+
+@mcp.tool()
+async def get_log_context(
+    version: str, line: int, before: int = 3, after: int = 3
+) -> dict:
+    """用搜索返回的 version 和 line 查看同一分卷版本的相邻完整记录位置及短预览。前后各最多 10 条。
+    focus 表示目标记录，truncated 为真时用 read_log 从该条的 line 继续读原文。
+    """
+    return await asyncio.to_thread(ledger.context, version, line, before, after)
+
+
+@mcp.tool()
+async def get_log_timeline(
+    filters: Filters | None = None,
+    terms: list[str] | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    limit: int = 20,
+    after: list | None = None,
+) -> dict:
+    """按正文时间升序串联进程。与 search_logs 共用筛选，process 可传多个进程，排除没有时间的记录。
+    since/until 传带时区的 ISO 8601，next 原样传回 after。相同时间只保证稳定顺序。
+    """
+    return await asyncio.to_thread(
+        index.search, terms or [], filters, limit, after, since, until, timeline=True
     )
 
 
@@ -145,14 +227,10 @@ def dashboards():
 
 
 def background(stop):
-    ready = False
     configured = False
     dash_retry = clean_at = 0
     while not stop.is_set():
         try:
-            if not ready:
-                index.initialize()
-                ready = True
             if not configured and time.monotonic() >= dash_retry:
                 try:
                     dashboards()
@@ -166,7 +244,6 @@ def background(stop):
                 continue
         except Exception:
             log.exception("导入服务等待依赖恢复")
-            ready = False
             stop.wait(3)
         stop.wait(0.5)
 
@@ -174,6 +251,10 @@ def background(stop):
 @asynccontextmanager
 async def lifespan(app):
     s.setup()
+    # Do not serve partial tag counts or advertise readiness during index recovery.
+    await asyncio.to_thread(index.initialize)
+    await asyncio.to_thread(ledger.synchronize)
+    await asyncio.to_thread(ledger.restore_deliveries)
     stop = threading.Event()
     worker = threading.Thread(target=background, args=(stop,), daemon=True)
     worker.start()
@@ -254,25 +335,8 @@ def preview(project: str = Form(...), files: list[UploadFile] = File(...)):
 
 @app.get("/api/batches")
 def history(before: str = "", limit: int = 50):
-    # Page before joining files. A concurrent upload cannot shift older pages.
-    where = ""
-    args = []
-    if before:
-        where = "WHERE (created, id) < (SELECT created, id FROM batches WHERE id=?)"
-        args.append(before)
-    args.append(max(1, min(limit, 100)))
     with s.database() as db:
-        rows = db.execute(
-            f"""
-          SELECT b.*, count(f.id) files, SUM(f.status='done') done,
-                 SUM(f.status IN ('failed','rejected')) failed,
-                 SUM(f.status='preview') pending
-          FROM (SELECT * FROM batches {where} ORDER BY created DESC, id DESC LIMIT ?) b
-          LEFT JOIN files f ON f.batch=b.id
-          GROUP BY b.id ORDER BY b.created DESC, b.id DESC""",
-            args,
-        )
-        return [dict(r) for r in rows]
+        return ledger.batch_page(db, before, max(1, min(limit, 100)))
 
 
 @app.get("/api/batches/{bid}")
@@ -353,7 +417,7 @@ def retry(bid: str, file_id: str | None = None):
 
 class Query(BaseModel):
     terms: list[str] = Field(default_factory=list)
-    filters: dict[str, str | list[str]] = Field(default_factory=dict)
+    filters: Filters = Field(default_factory=dict)
     limit: int = 20
     after: list | None = None
     since: str | None = None

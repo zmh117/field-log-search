@@ -30,7 +30,7 @@ Compose 部署一个单节点 OpenSearch 2.19.3、同版 Dashboards、官方 MCP
 2. 车间可选择或手输，每个文件须指定一个车间。上传页填写的值会带入整批预览。混装包可在预览页输入包内目录后点击「应用到文件」，只更新填过的字段。展开文件可逐个调整。对于无法从名称识别实例的文件，要跨批次识别同一来源，可填写现场一直沿用的来源标识。
 3. 点击「确认导入」。批次地址可分享，队列在虚拟机后台运行。文件状态显示新增、追加、重复或失败。损坏的归档应重新上传；暂时无法完成索引的文件可以单独重试。
 4. 点击「查看本批日志」，搜索批次号或 SQL 片段。每行填写一个候选词时取任一命中。打开命中旁的文件和行号查看原文，长记录可以继续读取。「日志探索」打开 Dashboards 的 Discover 页面，供同事进一步筛选或保存查询，安装时会创建 `field-logs` 数据视图。
-5. 「导入记录」每页列出 50 批，可继续加载更早的批次。每个批次都保留确认时的车间和文件标签。正文时间用于排查故障，首次成功导入日用于计算到期日。轮转后的同名分卷有独立引用。已经确认的前缀追加按字节范围分别到期。完整重复交付沿用原文引用，检索结果会汇集历次交付的标签。需要区分来源时请保持项目、车间和来源标识准确。
+5. 「导入记录」每页列出 50 批，可继续加载更早的批次。每个批次都保留确认时的车间和文件标签。正文时间用于排查故障，首次成功导入日用于计算到期日。轮转后的同名分卷有独立引用。已经确认的前缀追加按字节范围分别到期。完整重复交付沿用原文引用，每次上传的标签分别保存。需要区分来源时请保持项目、车间和来源标识准确。
 
 ### 共享标签
 
@@ -38,6 +38,7 @@ Compose 部署一个单节点 OpenSearch 2.19.3、同版 Dashboards、官方 MCP
 - 所有项目和同事共用候选。首次手输 `观澜001` 并确认导入后，其他同事点车间输入框即可选择。只做预览不会记录新值。「文件标签」仍可用逗号分隔多个自由标记。
 - 删除只影响今后的候选。历史日志仍可按原车间名筛选。若整个「环境」标签已删除，在查询页的「标签」框输入 `环境=生产` 仍可查到保留期内的记录。重新输入已删除的候选值并确认导入，会将该值再次加入共享列表。
 - 标签名最长 32 字，不能含等号。每份文件最多 25 个标签，命名标签和自由标记合计，每个标签含名称和等号最多 80 字。车间单独保存。
+- 工作台和项目 MCP 要求批次号、标签同时出现在同一次上传的同一份文件上。同一份日志首次标记「生产、深圳」，再次上传标记「测试、东莞」，查「生产、东莞」不会命中。命中只计一条，展示其中一组匹配标签及对应批次。
 
 默认最多展开 5 层压缩包，最外层算第 1 层，可在 `.env` 调整 `MAX_ARCHIVE_DEPTH`。包内单文件最大 256 MiB。每批上传和累计展开量分别限 2 GiB，各层共享 2,000 个归档条目的额度，内包本身及其内容都计入展开量。应用配置项见 `app/settings.py`。调整上传上限时同步调整内网代理的 `client_max_body_size`。持久卷 `app-data` 保存 SQLite 和证据字节，`search-data` 保存 OpenSearch 数据及 Dashboards 配置。
 
@@ -49,7 +50,7 @@ Dashboards 默认使用简体中文。Compose 挂载 `config/dashboards-i18n`，
 
 | 地址 | 工具 |
 | --- | --- |
-| `/mcp` | `list_projects`、`list_labels`、`search_logs`、`read_log`、`search_code`、`read_code` |
+| `/mcp` | 项目 MCP。查询项目和标签、上传批次、日志统计、时间线和证据原文，以及指定 SVN 修订的代码。 |
 | `/opensearch/mcp` | 官方 MCP。通过只读代理使用 `SearchIndexTool`、`IndexMappingTool` 查询 `field-logs`。可用工具以客户端实际列表为准。 |
 
 以 Codex 客户端为例，将下面的主机地址替换为内网地址。
@@ -59,9 +60,48 @@ codex mcp add field-evidence --url http://127.0.0.1:18760/mcp
 codex mcp add field-opensearch --url http://127.0.0.1:18760/opensearch/mcp
 ```
 
-- `list_labels` 列出当前共享候选。用 `search_logs` 传 `{"terms":["GetLastErr","Duplicate"],"filters":{"project":"三九现场","shop":"观澜001","tags":["环境=生产","基地=深圳"]},"limit":10}`，关键词取任一命中，标签须全部匹配。`tags` 也可传单个字符串。下一页传回 `next` 到 `after`。用 `read_log(version,line,count)` 展开原文，继续读时传回 `next.line`、`next.offset`。
-- 用官方搜索时选 `field-logs` 别名，先取计数或限制返回字段，例如 `{"size":5,"track_total_hits":true,"_source":["file","line","preview","evidence"],"query":{"term":{"shop":"提取车间"}}}`。该别名同时应用保留期与导入发布条件。多行记录使用 `message` 搜索。长消息在同一条 OpenSearch 文档内分段索引；每个字面查询词最多 256 字符。
-- `search_code` 需要项目、修订号和搜索词。多个代码源时传 `source_name`。从日志查类似 `../../src/DbHandle.cpp` 的路径时设置 `names_only=true`，再用返回的路径与修订调用 `read_code`。正则搜索需显式指定 `regex=true`。
+### Agent 如何排查
+
+用 `list_projects` 和 `list_labels` 查看当前选项。查历史标签时可以先看批次。下面以观澜001的生产环境为例，批次号和版本号用上一步返回的实际值替换。
+
+| 工具 | 参数示例 | 用途 |
+| --- | --- | --- |
+| `list_import_batches` | `{"shop":"观澜001","tags":"环境=生产","limit":5}` | 按上传时间倒序返回整批进度、最多三组匹配的文件标签。用 `next` 作为下一页的 `before`。历史批次可能已过期或尚未导入。 |
+| `get_log_overview` | `{"filters":{"batches":"批次号"}}` | 查询可见记录总数、正文时间范围、无时间记录数、错误数、级别和前十个进程。 |
+| `aggregate_logs` | `{"group_by":"tag:基地","filters":{"shop":"观澜001","tags":"环境=生产"}}` | 按自定义标签分组。车间用 `shop`，进程用 `process`，错误类型用 `error_type`。每组内同一条记录只计一次，跨组可能重叠。 |
+| `search_logs` | `{"terms":["GetLastErr","Duplicate"],"filters":{"shop":"观澜001","tags":["环境=生产","基地=深圳"]},"limit":10}` | 任一关键词字面命中，返回匹配的 `batch_id`、标签、版本、行号和片段。空关键词列表可只按字段筛选。 |
+| `get_log_timeline` | `{"filters":{"batches":"批次号","process":["run","cfg"]},"since":"2026-12-02T08:00:00+08:00","until":"2026-12-02T08:05:00+08:00"}` | 按正文时间合并多个进程，跳过无时间记录。同一时间的排列只用于稳定翻页。 |
+| `get_log_context` | `{"version":"版本号","line":903,"before":2,"after":3}` | 定位行号所属记录，前后各最多 10 条，保留多行记录边界。只读指定版本尚未到期的内容。 |
+| `read_log` | `{"version":"版本号","line":903,"count":20}` | 查看原文，预览标注 `truncated` 时可从该记录起始行读起。继续读时传回 `next.line`、`next.offset`。 |
+
+总览、分组、搜索和时间线共用 `filters`、`terms`、`since` 和 `until`。批次用 `batches` 传一个编号，进程列表取任一，标签列表须全部匹配。搜索和时间线用 `next` 作为下一页的 `after`。错误数统计 ERROR、FATAL、CRITICAL。`error_type` 按正文关键词依次归为唯一键冲突、死锁、超时、连接异常、未分类。根因需结合上下文与源码核实。
+
+`search_code` 需要项目、修订号和搜索词。多个代码源时传 `source_name`。从日志查类似 `../../src/DbHandle.cpp` 的路径时设置 `names_only=true`，再用返回的路径与修订调用 `read_code`。正则搜索需显式指定 `regex=true`。
+
+### 官方 MCP 的组合查询
+
+使用 `SearchIndexTool` 时选 `field-logs` 别名，它应用保留期与导入发布条件。多行记录使用 `message` 搜索，单个字面关键词最多 256 字符。顶层 `tags`、`batches` 汇集历次上传的值，供 Discover 展示和单项筛选。要组合多个标签或批次与标签，请将所有关联条件放入同一个 `nested` 查询。下面的 `query_dsl` 只返回数量。
+
+```json
+{
+  "size": 0,
+  "track_total_hits": true,
+  "query": {
+    "nested": {
+      "path": "deliveries",
+      "query": {
+        "bool": {
+          "filter": [
+            {"term": {"deliveries.batch": "批次号"}},
+            {"term": {"deliveries.tags": "环境=生产"}},
+            {"term": {"deliveries.tags": "基地=深圳"}}
+          ]
+        }
+      }
+    }
+  }
+}
+```
 
 ## SVN 配置
 
@@ -70,6 +110,8 @@ codex mcp add field-opensearch --url http://127.0.0.1:18760/opensearch/mcp
 服务使用容器内 `/data/svn-auth` 的 Subversion 客户端配置。可由部署人员用测试过的只读 SVN 账号预置认证缓存与受信 CA，也可以通过 Compose 覆盖将企业维护的 SVN 配置目录挂载至此。在上传容器里用 `svn info --config-dir /data/svn-auth --non-interactive -r 修订号 仓库地址` 验证连通和权限。生产凭据仅在虚拟机配置。代码源更新后再次查询所需修订即可。
 
 ## 备份、恢复与回退
+
+从只有顶层批次和标签的版本升级时，先按下文备份。新版首次启动会根据导入账本逐批补齐索引中的文件标签组合，完成后应用才就绪。这个过程可中断后继续，保留原文引用和到期日。等待时间取决于现有索引大小，必要时增加 Compose 的等待时长。
 
 在没有导入任务运行时暂停此项目，成对备份两份卷。备份目录使用新目录，保存在虚拟机外；另保存部署版本、镜像版本、项目配置和内网地址配置。备份中的源码与 SVN 配置应按现场原文相同的访问范围保管。
 
