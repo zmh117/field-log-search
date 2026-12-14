@@ -1,0 +1,269 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  ArrowRight,
+  FileArchive,
+  FileText,
+  Files,
+  Info,
+  LoaderCircle,
+  Plus,
+  Tags,
+  X,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { api, message, fileSize, type Fields } from "@/lib/api";
+import { FieldsForm, ManageLabels, useCatalog } from "./labels";
+import { HistoryList } from "./history";
+import { Warning, Steps, Title } from "./shared";
+import art from "./upload.svg";
+
+type Props = { preview: (id: string, fields: Fields) => void };
+export function Upload({ preview }: Props) {
+  const [projects, setProjects] = useState<string[]>([]);
+  const [project, setProject] = useState("");
+  const [fields, setFields] = useState<Fields>({});
+  const [files, setFiles] = useState<File[]>([]);
+  const [drag, setDrag] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const input = useRef<HTMLInputElement>(null);
+  const catalog = useCatalog();
+  useEffect(() => {
+    api<Record<string, unknown>>("projects")
+      .then((data) => {
+        const options = Object.keys(data);
+        setProjects(options);
+        setProject(options[0] || "");
+      })
+      .catch((e) => setError(message(e)));
+  }, []);
+  function add(files: FileList | null) {
+    if (!files?.length || busy) return;
+    setError("");
+    setFiles((old) => [...old, ...Array.from(files)]);
+  }
+  async function submit() {
+    if (!files.length) {
+      input.current?.click();
+      return;
+    }
+    setBusy(true);
+    setError("");
+    const form = new FormData();
+    form.append("project", project);
+    files.forEach((file) => form.append("files", file));
+    try {
+      const batch = await api<{ id: string }>("batches", {
+        method: "POST",
+        body: form,
+      });
+      preview(batch.id, fields);
+    } catch (e) {
+      setError(message(e));
+      setBusy(false);
+    }
+  }
+  return (
+    <>
+      <Title action={<Steps step={0} />}>上传日志</Title>
+      <Card className="upload-card">
+        <div className="upload-columns">
+          <section className="file-panel">
+            <div className="section-line">
+              <h2>
+                <Files />
+                日志文件
+              </h2>
+              {files.length > 0 && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="text-primary"
+                  disabled={busy}
+                  onClick={() => input.current?.click()}
+                >
+                  <Plus />
+                  继续添加
+                </Button>
+              )}
+            </div>
+            <div
+              className="file-area"
+              data-drag={drag}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDrag(true);
+              }}
+              onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node))
+                  setDrag(false);
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDrag(false);
+                add(e.dataTransfer.files);
+              }}
+            >
+              <input
+                ref={input}
+                type="file"
+                id="files"
+                hidden
+                multiple
+                accept=".log,.zip,.tar,.tar.gz,.tgz"
+                onChange={(e) => {
+                  add(e.target.files);
+                  e.target.value = "";
+                }}
+              />
+              {!files.length ? (
+                <button
+                  className="drop-zone"
+                  type="button"
+                  onClick={() => input.current?.click()}
+                >
+                  <img src={art} width="155" height="105" alt="" />
+                  <strong>
+                    拖拽文件到此处，或<span>点击选择</span>
+                  </strong>
+                  <small>支持 .log、.zip、.tar、.tar.gz、.tgz</small>
+                  <small>可多选，自动解压嵌套压缩包</small>
+                </button>
+              ) : (
+                <div className="selected-files">
+                  {files.map((file, i) => (
+                    <div className="file-row" key={i}>
+                      {/\.log$/i.test(file.name) ? (
+                        <FileText />
+                      ) : (
+                        <FileArchive />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium" title={file.name}>
+                          {file.name}
+                        </div>
+                        <div className="mt-1 text-xs text-muted-foreground">
+                          {fileSize(file.size)}
+                        </div>
+                      </div>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={"移除" + file.name}
+                        disabled={busy}
+                        onClick={() =>
+                          setFiles(files.filter((_, index) => index !== i))
+                        }
+                      >
+                        <X />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            {files.length > 0 && (
+              <div className="mt-1 flex items-center justify-between text-xs text-muted-foreground">
+                共 {files.length} 个文件 ·{" "}
+                {fileSize(files.reduce((n, f) => n + f.size, 0))}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => setFiles([])}
+                >
+                  清空
+                </Button>
+              </div>
+            )}
+          </section>
+          <section>
+            <div className="section-line">
+              <h2>
+                <Tags />
+                归属与标签
+              </h2>
+              <ManageLabels
+                catalog={catalog}
+                removed={(name) =>
+                  setFields((current) => {
+                    const next = { ...current };
+                    delete next[name];
+                    return next;
+                  })
+                }
+              />
+            </div>
+            <FieldsForm
+              catalog={catalog}
+              prefix="upload-"
+              values={fields}
+              set={setFields}
+            >
+              <div className="field">
+                <label htmlFor="project">
+                  项目 <span className="text-destructive">*</span>
+                </label>
+                <Select
+                  value={project}
+                  onValueChange={setProject}
+                  disabled={busy}
+                >
+                  <SelectTrigger
+                    id="project"
+                    aria-label="项目"
+                    className="w-full"
+                  >
+                    <SelectValue placeholder="选择项目" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {projects.map((p) => (
+                      <SelectItem key={p} value={p}>
+                        {p}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </FieldsForm>
+          </section>
+        </div>
+        <Warning text={error || catalog.error} />
+        <div className="upload-footer">
+          <p>
+            <Info />
+            预览时可按目录或单个文件调整车间和标签
+          </p>
+          <Button
+            id="preview-btn"
+            size="lg"
+            className="action"
+            onClick={submit}
+            disabled={busy || !project}
+          >
+            {busy ? (
+              <>
+                <LoaderCircle className="animate-spin" />
+                正在上传并解包…
+              </>
+            ) : (
+              <>
+                上传并预览
+                <ArrowRight />
+              </>
+            )}
+          </Button>
+        </div>
+      </Card>
+      <HistoryList recent />
+    </>
+  );
+}

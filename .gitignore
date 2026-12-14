@@ -6,3 +6,6 @@ __pycache__/
 *.pyc
 /logs/
 .DS_Store
+
+frontend/node_modules/
+frontend/dist/

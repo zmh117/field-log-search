@@ -199,7 +199,11 @@ def search(terms=(), filters=None, limit=20, after=None, since=None, until=None)
             "file",
         }:
             raise ValueError("不支持的筛选字段")
-        if value:
+        if isinstance(value, list):
+            if field != "tags" or len(value) > 25:
+                raise ValueError("仅 tags 支持列表，最多 25 个标签")
+            fs.extend({"term": {"tags": tag}} for tag in set(value) if tag)
+        elif value:
             fs.append({"term": {field: value}})
     if since or until:
         fs.append(

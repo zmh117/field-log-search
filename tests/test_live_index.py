@@ -41,7 +41,7 @@ class IndexIntegration(unittest.TestCase):
         index.initialize()
         self.addCleanup(index.request, "DELETE", "/" + name)
         self.project = next(iter(s.projects()))
-        self.shop = s.projects()[self.project]["workshops"][0]
+        self.shop = "集成测试车间"
 
     def stage(self, data, shop=None):
         upload = SimpleNamespace(
@@ -109,6 +109,48 @@ class IndexIntegration(unittest.TestCase):
             raw = client.get("/api/raw/" + versions[-1]).raise_for_status().json()
             self.assertEqual(raw["text"], body.decode())
         self.assertEqual(versions[0], versions[1])
+
+    def test_deleted_choices_do_not_change_index_or_evidence(self):
+        from fastapi.testclient import TestClient
+        from app.main import app
+
+        client = TestClient(app)
+        self.addCleanup(client.close)
+        bid = (
+            client.post(
+                "/api/batches",
+                data={"project": self.project},
+                files={"files": ("probe.log", b"preserved\n")},
+            )
+            .raise_for_status()
+            .json()["id"]
+        )
+        row = self.status(bid)
+        path = "/api/batches/" + bid
+        client.post(
+            path + "/confirm",
+            json=[
+                {
+                    "id": row["id"],
+                    "shop": "观澜001",
+                    "labels": {"环境": "生产", "基地": "深圳"},
+                }
+            ],
+        ).raise_for_status()
+        self.assertTrue(ledger.work_one())
+        query = {"filters": {"shop": "观澜001", "tags": ["环境=生产", "基地=深圳"]}}
+        before = client.post("/api/search", json=query).raise_for_status().json()
+        self.assertEqual(before["total"], 1)
+        self.assertEqual(
+            index.search(filters={"tags": ["环境=生产", "基地=其他"]})["total"], 0
+        )
+        for item in [{"name": "车间", "value": "观澜001"}, {"name": "环境"}]:
+            client.request("DELETE", "/api/labels", json=item).raise_for_status()
+        s.setup()
+        self.assertEqual(client.post("/api/search", json=query).json(), before)
+        self.assertEqual(
+            ledger.read_raw(before["hits"][0]["version"])["text"], "preserved\n"
+        )
 
     def test_publication_retry_and_rotation(self):
         initial = b"[2026-09-01 01:00:00.000 tid=-2] [INFO] origin\n"

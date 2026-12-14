@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, Field
 
-from . import archive, index, ledger, settings as s, source
+from . import archive, index, labels, ledger, settings as s, source
 
 mcp = FastMCP(
     "现场证据",
@@ -30,13 +30,15 @@ log = logging.getLogger("uvicorn.error")
 @mcp.tool()
 async def search_logs(
     terms: list[str],
-    filters: dict[str, str] | None = None,
+    filters: dict[str, str | list[str]] | None = None,
     limit: int = 15,
     after: list | None = None,
     since: str | None = None,
     until: str | None = None,
 ) -> dict:
-    """查字面关键词（任一命中）。筛选字段有 project/shop/tags/batches/process/instance/file/level。"""
+    """查字面关键词（任一命中）。筛选字段有 project/shop/tags/batches/process/instance/file/level。
+    shop 传车间名，tags 可传单个标签或全部须匹配的列表，如 ["环境=生产", "基地=深圳"]。
+    """
     return await asyncio.to_thread(
         index.search, terms, filters, limit, after, since, until
     )
@@ -52,11 +54,26 @@ async def read_log(
 
 @mcp.tool()
 def list_projects() -> dict:
-    """列出项目、车间及可选 SVN 代码源名称。"""
+    """列出项目、共享车间候选及可选 SVN 代码源名称。"""
+    with s.database() as db:
+        shops = [
+            row[0]
+            for row in db.execute(
+                "SELECT value FROM label_choices WHERE name=? ORDER BY value",
+                (labels.SHOP,),
+            )
+        ]
     return {
-        name: {"workshops": v["workshops"], "sources": list(v.get("sources", {}))}
+        name: {"workshops": shops, "sources": list(v.get("sources", {}))}
         for name, v in s.projects().items()
     }
+
+
+@mcp.tool()
+def list_labels() -> dict:
+    """列出当前共享标签和候选值。历史日志仍可按已删除的值查询。"""
+    with s.database() as db:
+        return labels.catalog(db)
 
 
 @mcp.tool()
@@ -170,7 +187,8 @@ async def lifespan(app):
 
 app = FastAPI(title="现场日志", lifespan=lifespan)
 app.mount("/mcp", mcp.streamable_http_app())
-app.mount("/static", StaticFiles(directory=s.ROOT / "static"), name="static")
+UI = s.ROOT / "frontend" / "dist"
+app.mount("/static", StaticFiles(directory=UI, check_dir=False), name="static")
 
 
 @app.exception_handler(ValueError)
@@ -191,7 +209,7 @@ async def dependency(_, exc):
 
 @app.get("/")
 def home():
-    return FileResponse(s.ROOT / "static/index.html")
+    return FileResponse(UI / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/health")
@@ -205,20 +223,56 @@ def projects():
     return list_projects()
 
 
+@app.get("/api/labels")
+def label_options():
+    return list_labels()
+
+
+class LabelEdit(BaseModel):
+    name: str
+    value: str | None = None
+
+
+@app.post("/api/labels")
+def add_label(item: LabelEdit):
+    with s.database() as db:
+        labels.edit(db, item.name, item.value, remove=False)
+        return labels.catalog(db)
+
+
+@app.delete("/api/labels")
+def remove_label(item: LabelEdit):
+    with s.database() as db:
+        labels.edit(db, item.name, item.value, remove=True)
+        return labels.catalog(db)
+
+
 @app.post("/api/batches")
 def preview(project: str = Form(...), files: list[UploadFile] = File(...)):
     return {"id": archive.preview(files, project)}
 
 
 @app.get("/api/batches")
-def history():
+def history(before: str = "", limit: int = 50):
+    # Page before joining files. A concurrent upload cannot shift older pages.
+    where = ""
+    args = []
+    if before:
+        where = "WHERE (created, id) < (SELECT created, id FROM batches WHERE id=?)"
+        args.append(before)
+    args.append(max(1, min(limit, 100)))
     with s.database() as db:
-        return [
-            dict(r)
-            for r in db.execute("""SELECT b.*, count(f.id) files,
-          SUM(f.status='done') done,SUM(f.status IN ('failed','rejected')) failed FROM batches b
-          LEFT JOIN files f ON f.batch=b.id GROUP BY b.id ORDER BY b.created DESC LIMIT 50""")
-        ]
+        rows = db.execute(
+            f"""
+          SELECT b.*, count(f.id) files, SUM(f.status='done') done,
+                 SUM(f.status IN ('failed','rejected')) failed,
+                 SUM(f.status='preview') pending
+          FROM (SELECT * FROM batches {where} ORDER BY created DESC, id DESC LIMIT ?) b
+          LEFT JOIN files f ON f.batch=b.id
+          GROUP BY b.id ORDER BY b.created DESC, b.id DESC""",
+            args,
+        )
+        return [dict(r) for r in rows]
 
 
 @app.get("/api/batches/{bid}")
@@ -245,6 +299,7 @@ def batch(bid: str):
 class Assignment(BaseModel):
     id: str
     shop: str
+    labels: dict[str, str] = Field(default_factory=dict, max_length=25)
     tags: list[str] = Field(default_factory=list, max_length=25)
     source_hint: str = Field(default="", max_length=250)
 
@@ -252,27 +307,36 @@ class Assignment(BaseModel):
 @app.post("/api/batches/{bid}/confirm")
 def confirm(bid: str, items: list[Assignment]):
     with s.database() as db:
-        current = batch(bid)
-        allowed = s.projects()[current["project"]]["workshops"]
-        expected = {f["id"] for f in current["files"] if f["status"] == "preview"}
-        if set(i.id for i in items) != expected or len(items) != len(expected):
+        db.execute("BEGIN IMMEDIATE")
+        expected = {
+            r[0]
+            for r in db.execute(
+                "SELECT id FROM files WHERE batch=? AND status='preview'", (bid,)
+            )
+        }
+        if (
+            not expected
+            or {i.id for i in items} != expected
+            or len(items) != len(expected)
+        ):
             raise ValueError("预览内容已变化，请刷新批次")
+        groups = {r[0] for r in db.execute("SELECT name FROM label_groups")}
+        choices = set()
         for item in items:
-            if item.shop not in allowed or any(len(tag) > 80 for tag in item.tags):
-                raise ValueError("请选择项目已有车间，标签最多 80 字")
-            result = db.execute(
+            shop, tags, pairs = labels.prepare(item, groups)
+            choices.update(pairs)
+            db.execute(
                 """UPDATE files SET shop=?,tags=?,source_hint=?,status='queued'
                  WHERE id=? AND batch=? AND status='preview'""",
                 (
-                    item.shop,
-                    json.dumps(sorted(set(t.strip() for t in item.tags if t.strip()))),
+                    shop,
+                    json.dumps(tags, ensure_ascii=False),
                     item.source_hint.strip(),
                     item.id,
                     bid,
                 ),
             )
-            if result.rowcount != 1:
-                raise ValueError("批次已提交")
+        labels.remember(db, choices)
     return {"queued": len(items)}
 
 
@@ -289,7 +353,7 @@ def retry(bid: str, file_id: str | None = None):
 
 class Query(BaseModel):
     terms: list[str] = Field(default_factory=list)
-    filters: dict[str, str] = Field(default_factory=dict)
+    filters: dict[str, str | list[str]] = Field(default_factory=dict)
     limit: int = 20
     after: list | None = None
     since: str | None = None

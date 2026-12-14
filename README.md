@@ -4,7 +4,7 @@
 
 ## 在虚拟机启动
 
-准备 Linux、Docker Engine、Compose v2 或更新版本，以及本地 SSD。先在 `config/projects.json` 填写项目和车间，源码仓库可以稍后再配。保留期默认 90 个自然日，时区默认 Asia/Shanghai。运行目录包含本仓库全部文件。
+准备 Linux、Docker Engine、Compose v2 或更新版本，以及本地 SSD。先在 `config/projects.json` 填写项目，源码仓库可以稍后再配。首次启用共享标签时，系统从配置的 `workshops` 和历史批次读取车间候选。之后在工作台维护，重启不会恢复已删除的选项。保留期默认 90 个自然日，时区默认 Asia/Shanghai。运行目录包含本仓库全部文件。
 
 ```sh
 sudo sysctl -w vm.max_map_count=262144
@@ -18,13 +18,26 @@ docker compose ps
 
 Compose 部署一个单节点 OpenSearch 2.19.3、同版 Dashboards、官方 MCP 0.9.0、上传应用和内网代理。首次构建和拉取镜像需要联网。单机部署的停机会同时影响上传和查询。
 
+## 工作台界面开发
+
+工作台使用 React、TypeScript、Vite、Tailwind CSS 和 shadcn/ui。组件源码在 `frontend/src/components/ui`，主题和响应式布局在 `frontend/src/style.css`。Docker 构建时编译前端，由应用直接提供静态文件。虚拟机只需要 Docker，浏览器不依赖外部 CDN。
+
+在本地开发界面时，先按上面的步骤启动服务。使用 Node.js 22.14 或更高版本，在 `frontend` 目录运行 `npm ci` 和 `npm run dev`，开发服务器会将接口请求转发到本机 18760 端口。运行 `npm run build` 可检查类型并生成 `frontend/dist`。本机直接启动 FastAPI 时需先完成这一步。
+
 ## 上传和排查
 
 1. 进入「上传日志」，选项目，选择一个或多个 .log、.zip、.tar、.tar.gz 或 .tgz。现场总包可以直接上传。点击「上传并预览」后会逐层展开内包，例如清单中的 `提取车间/进程.tar.gz/logs/run.log`。损坏或没有日志的内包会单列原因，同批其他有效文件仍可确认。
-2. 选择车间。可给所有文件设置标签，也可填写包内目录批量应用，再逐个调整。对于无法从名称识别实例的文件，要跨批次识别同一来源，可填写现场一直沿用的来源标识。
+2. 车间可选择或手输，每个文件须指定一个车间。上传页填写的值会带入整批预览。混装包可在预览页输入包内目录后点击「应用到文件」，只更新填过的字段。展开文件可逐个调整。对于无法从名称识别实例的文件，要跨批次识别同一来源，可填写现场一直沿用的来源标识。
 3. 点击「确认导入」。批次地址可分享，队列在虚拟机后台运行。文件状态显示新增、追加、重复或失败。损坏的归档应重新上传；暂时无法完成索引的文件可以单独重试。
 4. 点击「查看本批日志」，搜索批次号或 SQL 片段。每行填写一个候选词时取任一命中。打开命中旁的文件和行号查看原文，长记录可以继续读取。「日志探索」打开 Dashboards 的 Discover 页面，供同事进一步筛选或保存查询，安装时会创建 `field-logs` 数据视图。
-5. 单车间的文件归属由上传选择决定。正文时间用于排查故障，首次成功导入日用于计算到期日。轮转后的同名分卷有独立引用。已经确认的前缀追加按字节范围分别到期。完整重复交付只增加批次关联；内容局部相似时保留独立版本供人工核对。
+5. 「导入记录」每页列出 50 批，可继续加载更早的批次。每个批次都保留确认时的车间和文件标签。正文时间用于排查故障，首次成功导入日用于计算到期日。轮转后的同名分卷有独立引用。已经确认的前缀追加按字节范围分别到期。完整重复交付沿用原文引用，检索结果会汇集历次交付的标签。需要区分来源时请保持项目、车间和来源标识准确。
+
+### 共享标签
+
+- 在上传页或批次预览页点「管理标签」，可以增加标签名、预设选项或删除选项。默认有「环境」和「基地」，都可删除。「车间」参与来源识别，必须保留这个字段，候选值可自由增删。
+- 所有项目和同事共用候选。首次手输 `观澜001` 并确认导入后，其他同事点车间输入框即可选择。只做预览不会记录新值。「文件标签」仍可用逗号分隔多个自由标记。
+- 删除只影响今后的候选。历史日志仍可按原车间名筛选。若整个「环境」标签已删除，在查询页的「标签」框输入 `环境=生产` 仍可查到保留期内的记录。重新输入已删除的候选值并确认导入，会将该值再次加入共享列表。
+- 标签名最长 32 字，不能含等号。每份文件最多 25 个标签，命名标签和自由标记合计，每个标签含名称和等号最多 80 字。车间单独保存。
 
 默认最多展开 5 层压缩包，最外层算第 1 层，可在 `.env` 调整 `MAX_ARCHIVE_DEPTH`。包内单文件最大 256 MiB。每批上传和累计展开量分别限 2 GiB，各层共享 2,000 个归档条目的额度，内包本身及其内容都计入展开量。应用配置项见 `app/settings.py`。调整上传上限时同步调整内网代理的 `client_max_body_size`。持久卷 `app-data` 保存 SQLite 和证据字节，`search-data` 保存 OpenSearch 数据及 Dashboards 配置。
 
@@ -36,7 +49,7 @@ Dashboards 默认使用简体中文。Compose 挂载 `config/dashboards-i18n`，
 
 | 地址 | 工具 |
 | --- | --- |
-| `/mcp` | `list_projects`、`search_logs`、`read_log`、`search_code`、`read_code` |
+| `/mcp` | `list_projects`、`list_labels`、`search_logs`、`read_log`、`search_code`、`read_code` |
 | `/opensearch/mcp` | 官方 MCP。通过只读代理使用 `SearchIndexTool`、`IndexMappingTool` 查询 `field-logs`。可用工具以客户端实际列表为准。 |
 
 以 Codex 客户端为例，将下面的主机地址替换为内网地址。
@@ -46,7 +59,7 @@ codex mcp add field-evidence --url http://127.0.0.1:18760/mcp
 codex mcp add field-opensearch --url http://127.0.0.1:18760/opensearch/mcp
 ```
 
-- `search_logs` 可传 `{"terms":["GetLastErr","Duplicate"],"filters":{"project":"三九现场","shop":"提取车间"},"limit":10}`，返回计数、片段和分卷版本。下一页传回 `next` 到 `after`。用 `read_log(version,line,count)` 展开原文，继续读时传回 `next.line`、`next.offset`。
+- `list_labels` 列出当前共享候选。用 `search_logs` 传 `{"terms":["GetLastErr","Duplicate"],"filters":{"project":"三九现场","shop":"观澜001","tags":["环境=生产","基地=深圳"]},"limit":10}`，关键词取任一命中，标签须全部匹配。`tags` 也可传单个字符串。下一页传回 `next` 到 `after`。用 `read_log(version,line,count)` 展开原文，继续读时传回 `next.line`、`next.offset`。
 - 用官方搜索时选 `field-logs` 别名，先取计数或限制返回字段，例如 `{"size":5,"track_total_hits":true,"_source":["file","line","preview","evidence"],"query":{"term":{"shop":"提取车间"}}}`。该别名同时应用保留期与导入发布条件。多行记录使用 `message` 搜索。长消息在同一条 OpenSearch 文档内分段索引；每个字面查询词最多 256 字符。
 - `search_code` 需要项目、修订号和搜索词。多个代码源时传 `source_name`。从日志查类似 `../../src/DbHandle.cpp` 的路径时设置 `names_only=true`，再用返回的路径与修订调用 `read_code`。正则搜索需显式指定 `regex=true`。
 

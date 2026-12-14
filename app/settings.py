@@ -7,6 +7,8 @@ from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from . import labels
+
 ROOT = Path(__file__).resolve().parent.parent
 DATA = Path(os.getenv("FIELD_DATA", ROOT / ".data"))
 CONFIG = Path(os.getenv("PROJECT_CONFIG", ROOT / "config/projects.json"))
@@ -42,6 +44,7 @@ def database():
     db = sqlite3.connect(DATA / "ledger.sqlite", timeout=60)
     db.row_factory = sqlite3.Row
     try:
+        db.execute("PRAGMA foreign_keys=ON")
         with db:
             yield db
     finally:
@@ -55,6 +58,7 @@ def setup():
         db.execute("PRAGMA journal_mode=WAL")
         db.executescript("""
           CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, project TEXT, created REAL);
+          CREATE INDEX IF NOT EXISTS batches_time ON batches(created, id);
           CREATE TABLE IF NOT EXISTS files(
             id TEXT PRIMARY KEY, batch TEXT, path TEXT, shop TEXT DEFAULT '', tags TEXT DEFAULT '[]',
             source_hint TEXT DEFAULT '', status TEXT, error TEXT DEFAULT '', note TEXT DEFAULT '',
@@ -73,3 +77,4 @@ def setup():
             published INTEGER, preparing INTEGER);
           INSERT OR IGNORE INTO publication VALUES(1,0,0,0);
         """)
+        labels.setup(db, projects())

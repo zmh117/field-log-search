@@ -1,0 +1,151 @@
+import { useEffect, useState } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  ArrowUpRight,
+  CircleHelp,
+  Compass,
+  History,
+  Search,
+  UploadCloud,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
+import { api } from "@/lib/api";
+import { Upload } from "./upload";
+import { HistoryList } from "./history";
+import { BatchPage } from "./batch";
+import { Logs, Evidence } from "./search";
+import { Title } from "./shared";
+import logo from "./logo.svg";
+import "./style.css";
+
+const nav = [
+  { page: "upload", label: "上传日志", icon: UploadCloud },
+  { page: "history", label: "导入记录", icon: History },
+  { page: "search", label: "查询日志", icon: Search },
+];
+function Header({ page }: { page: string }) {
+  const [health, setHealth] = useState<boolean>();
+  useEffect(() => {
+    const check = () =>
+      api("health")
+        .then(() => setHealth(true))
+        .catch(() => setHealth(false));
+    void check();
+    const timer = setInterval(check, 30000);
+    return () => clearInterval(timer);
+  }, []);
+  return (
+    <header className="topbar">
+      <div className="wrap top-inner">
+        <a className="brand" href="/">
+          <img src={logo} alt="" width="34" height="34" />
+          现场日志工作台
+        </a>
+        <nav aria-label="主导航">
+          {nav.map(({ page: id, label, icon: Icon }) => (
+            <a
+              key={id}
+              href={id === "upload" ? "/" : "?page=" + id}
+              aria-current={id === page ? "page" : undefined}
+            >
+              <Icon />
+              {label}
+            </a>
+          ))}
+          <a href="/discover" target="_blank" rel="noreferrer">
+            <Compass />
+            日志探索
+            <ArrowUpRight className="external" />
+          </a>
+        </nav>
+        <div className="service">
+          <span className="health" data-online={health}>
+            <i />
+            {health === undefined
+              ? "检查连接"
+              : health
+                ? "检索服务在线"
+                : "检索服务离线"}
+          </span>
+          <Popover>
+            <PopoverTrigger asChild>
+              <Button size="icon-sm" variant="ghost" aria-label="使用帮助">
+                <CircleHelp className="size-[18px]" />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-80 text-sm leading-6">
+              <h2>使用帮助</h2>
+              <p>选择项目和文件后，可在预览中为不同目录或单个文件指定车间。</p>
+              <p>标签候选由所有同事共享。删除候选不会改变已导入的日志。</p>
+              <p>
+                从导入记录打开批次即可查询本批日志，点击查询结果的行号可查看原文。
+              </p>
+            </PopoverContent>
+          </Popover>
+        </div>
+      </div>
+    </header>
+  );
+}
+function App() {
+  const url = new URLSearchParams(location.search);
+  const [batch, setBatch] = useState<string>(history.state?.draft?.batch || "");
+  const page = url.has("ref") ? "raw" : url.get("page") || "upload";
+  const view = batch ? "detail" : page;
+  useEffect(() => {
+    const back = () => setBatch(history.state?.draft?.batch || "");
+    window.addEventListener("popstate", back);
+    return () => window.removeEventListener("popstate", back);
+  }, []);
+  return (
+    <>
+      <Header
+        page={
+          view === "raw"
+            ? "search"
+            : view === "detail"
+              ? batch
+                ? "upload"
+                : "history"
+              : view
+        }
+      />
+      <main className="wrap">
+        {view === "history" ? (
+          <>
+            <Title>导入记录</Title>
+            <HistoryList />
+          </>
+        ) : view === "detail" ? (
+          <BatchPage
+            key={batch || url.get("batch")}
+            id={batch || url.get("batch") || ""}
+            initial={history.state?.draft?.fields || {}}
+          />
+        ) : view === "search" ? (
+          <Logs params={url} />
+        ) : view === "raw" ? (
+          <Evidence reference={url.get("ref") || ""} />
+        ) : (
+          <Upload
+            preview={(id, fields) => {
+              history.pushState(
+                { draft: { batch: id, fields } },
+                "",
+                "?page=detail&batch=" + id,
+              );
+              setBatch(id);
+              window.scrollTo(0, 0);
+            }}
+          />
+        )}
+      </main>
+    </>
+  );
+}
+createRoot(document.getElementById("root")!).render(<App />);
