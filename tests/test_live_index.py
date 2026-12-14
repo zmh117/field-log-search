@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import httpx
 
-from app import archive, index, ledger, settings as s
+from app import archive, index, ledger, projects, settings as s
 
 
 @unittest.skipUnless(
@@ -58,6 +58,34 @@ class IndexIntegration(unittest.TestCase):
             return dict(
                 db.execute("SELECT * FROM files WHERE batch=?", (bid,)).fetchone()
             )
+
+    def test_project_rename_and_deletion_preserve_origin_and_search(self):
+        old = self.project
+        first = self.stage(b"project evidence\n", tags=["环境=原始"])
+        self.assertTrue(ledger.work_one())
+        version = self.status(first)["version"]
+        with s.database() as db:
+            projects.update(db, old, old, new_name="改名现场")
+        self.project = "改名现场"
+        second = self.stage(b"project evidence\n", tags=["环境=再次上传"])
+        self.assertTrue(ledger.work_one())
+        self.assertEqual(self.status(second)["kind"], "重复")
+        self.assertEqual(self.status(second)["version"], version)
+        with s.database() as db:
+            projects.update(db, old, self.project, deleted=True)
+        for name in (old, self.project):
+            filters = {"project": name}
+            self.assertEqual(index.overview(filters=filters)["total"], 1)
+            (hit,) = index.search(filters={**filters, "tags": "环境=原始"})["hits"]
+            self.assertEqual(hit["project"], self.project)
+            self.assertEqual(hit["batch_id"], first)
+            batches = ledger.list_batches(project=name)["batches"]
+            self.assertCountEqual([row["id"] for row in batches], [first, second])
+            self.assertEqual({row["project"] for row in batches}, {self.project})
+        self.assertEqual(
+            index.aggregate("project")["groups"], [{"key": self.project, "count": 1}]
+        )
+        self.assertEqual(ledger.read_raw(version)["text"], "project evidence\n")
 
     def test_repeated_file_keeps_tag_sets_separate_even_after_upgrade(self):
         data = b"same content\n"

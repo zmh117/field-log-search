@@ -23,6 +23,7 @@ import {
   type Raw,
   type Cursor,
 } from "@/lib/api";
+import { useProjects } from "./projects";
 import { useCatalog, Combo, FieldsForm } from "./labels";
 import { Busy, Title, Warning } from "./shared";
 
@@ -81,7 +82,7 @@ export function Logs({ params }: { params: URLSearchParams }) {
   const [form, setForm] = useState<Form>(
     () => history.state?.search || start(params),
   );
-  const [projects, setProjects] = useState<string[]>([]);
+  const projects = useProjects();
   const [data, setData] = useState<Results>();
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
@@ -110,9 +111,6 @@ export function Logs({ params }: { params: URLSearchParams }) {
   }
   useEffect(() => {
     void run(query.current);
-    api<Record<string, unknown>>("projects")
-      .then((v) => setProjects(Object.keys(v)))
-      .catch((e) => setError(message(e)));
   }, []);
   return (
     <>
@@ -171,7 +169,8 @@ export function Logs({ params }: { params: URLSearchParams }) {
                       id="f-project"
                       label={label}
                       placeholder="全部项目"
-                      values={projects}
+                      values={projects.rows.map((p) => p.name)}
+                      refresh={projects.refresh}
                       value={form.filters[k] || ""}
                       onChange={set}
                     />
@@ -228,7 +227,7 @@ export function Logs({ params }: { params: URLSearchParams }) {
           </div>
         </form>
       </Card>
-      <Warning text={error || catalog.error} />
+      <Warning text={error || projects.error || catalog.error} />
       {busy && !data && <Busy />}
       {data && (
         <Card className="form-card mt-6">

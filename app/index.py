@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 
 import httpx
 
-from . import mes, settings as s
+from . import mes, projects, settings as s
 
 URL = os.getenv("SEARCH_URL", "http://127.0.0.1:19228").rstrip("/")
 INDEX = "field-records-v1"
@@ -297,6 +297,8 @@ def query(terms=(), filters=None, since=None, until=None):
                 )
             fs.append({"terms": {field: value}})
         elif value and field != "batches":
+            if field == "project":
+                value = projects.key(value)
             fs.append({"term": {field: value}})
     if filters and (filters.get("tags") or filters.get("batches")):
         fs.append(
@@ -377,8 +379,10 @@ def search(
     used = 0
     tags = set(requested_tags(filters))
     batch = (filters or {}).get("batches")
+    names = projects.names() if found["hits"] else {}
     for item in found["hits"][:count]:
         doc = item["_source"]
+        doc["project"] = names.get(doc["project"], doc["project"])
         # Choose an actual matching assignment. Flattened fields are only for Discover.
         matches = [
             d
@@ -530,6 +534,10 @@ def aggregate(group_by, terms=(), filters=None, since=None, until=None, limit=10
             scope, {"groups": {"terms": {"field": group_by, "size": limit + 1}}}
         )
         rows = buckets(a["groups"]["buckets"])
+        if group_by == "project":
+            names = projects.names()
+            for row in rows:
+                row["key"] = names.get(row["key"], row["key"])
     elif group_by in ("tags", "batches") or group_by.startswith("tag:"):
         field = "batch" if group_by == "batches" else "tags"
         grouping = {

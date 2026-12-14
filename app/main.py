@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, Field
 
-from . import archive, index, labels, ledger, settings as s, source
+from . import archive, index, labels, ledger, projects, settings as s, source
 
 mcp = FastMCP(
     "现场证据",
@@ -168,20 +168,10 @@ async def read_log(
 
 
 @mcp.tool()
-def list_projects() -> dict:
-    """列出项目、共享车间候选及可选 SVN 代码源名称。"""
+def list_projects(include_deleted: bool = False) -> dict:
+    """列出项目、固定标识、共享车间和 SVN 代码源。查历史可设 include_deleted=true。"""
     with s.database() as db:
-        shops = [
-            row[0]
-            for row in db.execute(
-                "SELECT value FROM label_choices WHERE name=? ORDER BY value",
-                (labels.SHOP,),
-            )
-        ]
-    return {
-        name: {"workshops": shops, "sources": list(v.get("sources", {}))}
-        for name, v in s.projects().items()
-    }
+        return projects.catalog(db, include_deleted)
 
 
 @mcp.tool()
@@ -334,8 +324,48 @@ def health():
 
 
 @app.get("/api/projects")
-def projects():
-    return list_projects()
+def project_options(include_deleted: bool = False):
+    return list_projects(include_deleted)
+
+
+class NewProject(BaseModel):
+    name: str
+
+
+class ProjectRef(NewProject):
+    project_key: str
+
+
+class ProjectRename(ProjectRef):
+    new_name: str
+
+
+@app.post("/api/projects")
+def create_project(item: NewProject):
+    with s.database() as db:
+        projects.create(db, item.name)
+        return projects.catalog(db, include_deleted=True)
+
+
+@app.patch("/api/projects")
+def rename_project(item: ProjectRename):
+    with s.database() as db:
+        projects.update(db, item.project_key, item.name, new_name=item.new_name)
+        return projects.catalog(db, include_deleted=True)
+
+
+@app.delete("/api/projects")
+def delete_project(item: ProjectRef):
+    with s.database() as db:
+        projects.update(db, item.project_key, item.name, deleted=True)
+        return projects.catalog(db, include_deleted=True)
+
+
+@app.post("/api/projects/restore")
+def restore_project(item: ProjectRef):
+    with s.database() as db:
+        projects.update(db, item.project_key, item.name, deleted=False)
+        return projects.catalog(db, include_deleted=True)
 
 
 @app.get("/api/labels")
@@ -376,7 +406,12 @@ def history(before: str = "", limit: int = 50):
 @app.get("/api/batches/{bid}")
 def batch(bid: str):
     with s.database() as db:
-        row = db.execute("SELECT * FROM batches WHERE id=?", (bid,)).fetchone()
+        row = db.execute(
+            """SELECT b.id, b.created, COALESCE(p.name, b.project) project
+               FROM batches b LEFT JOIN projects p ON p.project_key=b.project
+               WHERE b.id=?""",
+            (bid,),
+        ).fetchone()
         if not row:
             raise HTTPException(404, "批次不存在")
         files = [
@@ -418,6 +453,10 @@ def confirm(bid: str, items: list[Assignment]):
             or len(items) != len(expected)
         ):
             raise ValueError("预览内容已变化，请刷新批次")
+        project = db.execute(
+            "SELECT project FROM batches WHERE id=?", (bid,)
+        ).fetchone()
+        projects.resolve(db, project["project"], active=True)
         groups = {r[0] for r in db.execute("SELECT name FROM label_groups")}
         choices = set()
         for item in items:

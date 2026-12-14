@@ -2,6 +2,7 @@ export type Groups = Record<string, string[]>;
 export type Fields = Record<string, string>;
 export type Batch = { id: string; project: string; created: number };
 export type Summary = Batch & {
+  project_key: string;
   files: number;
   done: number;
   pending: number;

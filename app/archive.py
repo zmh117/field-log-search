@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from functools import partial
 from pathlib import PurePosixPath
 
-from . import settings as s
+from . import projects, settings as s
 
 
 ARCHIVES = (".zip", ".tar", ".tar.gz", ".tgz")
@@ -51,8 +51,8 @@ def members(name, stream):
 
 
 def preview(files, project):
-    if project not in s.projects():
-        raise ValueError("请选择有效项目")
+    with s.database() as db:
+        project = projects.resolve(db, project, active=True)
     batch = s.uid()
     received = declared = entries = expanded = 0
     rows = []
@@ -153,6 +153,8 @@ def preview(files, project):
                 raise ValueError("上传大小超过限制")
             collect(name, partial(nullcontext, stream), 1, upload_size)
         with s.database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            projects.resolve(db, project, active=True)
             db.execute("INSERT INTO batches VALUES(?,?,?)", (batch, project, created))
             db.executemany(
                 "INSERT INTO files(id,batch,path,status,error,size,created) VALUES(?,?,?,?,?,?,?)",

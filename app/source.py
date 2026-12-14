@@ -7,11 +7,11 @@ import tempfile
 import threading
 from hashlib import sha256
 from pathlib import Path
-from . import settings as s
+from . import projects, settings as s
 
 
 def source_tree(project, source, revision):
-    sources = s.projects().get(project, {}).get("sources", {})
+    sources = s.projects().get(projects.key(project), {}).get("sources", {})
     if not sources:
         raise ValueError("该项目尚未配置 SVN 代码源")
     if not source and len(sources) == 1:

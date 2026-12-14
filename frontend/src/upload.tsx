@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import {
   ArrowRight,
   FileArchive,
@@ -21,14 +21,16 @@ import {
 } from "@/components/ui/select";
 import { api, message, fileSize, type Fields } from "@/lib/api";
 import { FieldsForm, ManageLabels, useCatalog } from "./labels";
+import { ManageProjects, useProjects } from "./projects";
 import { HistoryList } from "./history";
 import { Warning, Steps, Title } from "./shared";
 import art from "./upload.svg";
 
 type Props = { preview: (id: string, fields: Fields) => void };
 export function Upload({ preview }: Props) {
-  const [projects, setProjects] = useState<string[]>([]);
-  const [project, setProject] = useState("");
+  const projects = useProjects();
+  const active = projects.rows.filter((p) => !p.deleted);
+  const project = projects.selected;
   const [fields, setFields] = useState<Fields>({});
   const [files, setFiles] = useState<File[]>([]);
   const [drag, setDrag] = useState(false);
@@ -36,15 +38,6 @@ export function Upload({ preview }: Props) {
   const [error, setError] = useState("");
   const input = useRef<HTMLInputElement>(null);
   const catalog = useCatalog();
-  useEffect(() => {
-    api<Record<string, unknown>>("projects")
-      .then((data) => {
-        const options = Object.keys(data);
-        setProjects(options);
-        setProject(options[0] || "");
-      })
-      .catch((e) => setError(message(e)));
-  }, []);
   function add(files: FileList | null) {
     if (!files?.length || busy) return;
     setError("");
@@ -186,21 +179,24 @@ export function Upload({ preview }: Props) {
             )}
           </section>
           <section>
-            <div className="section-line">
+            <div className="section-line flex-wrap">
               <h2>
                 <Tags />
                 归属与标签
               </h2>
-              <ManageLabels
-                catalog={catalog}
-                removed={(name) =>
-                  setFields((current) => {
-                    const next = { ...current };
-                    delete next[name];
-                    return next;
-                  })
-                }
-              />
+              <div className="ml-auto flex items-center gap-3 max-[440px]:[&_svg]:hidden">
+                <ManageProjects projects={projects} disabled={busy} />
+                <ManageLabels
+                  catalog={catalog}
+                  removed={(name) =>
+                    setFields((current) => {
+                      const next = { ...current };
+                      delete next[name];
+                      return next;
+                    })
+                  }
+                />
+              </div>
             </div>
             <FieldsForm
               catalog={catalog}
@@ -214,7 +210,10 @@ export function Upload({ preview }: Props) {
                 </label>
                 <Select
                   value={project}
-                  onValueChange={setProject}
+                  onValueChange={projects.select}
+                  onOpenChange={(open) => {
+                    if (open) void projects.refresh();
+                  }}
                   disabled={busy}
                 >
                   <SelectTrigger
@@ -222,12 +221,14 @@ export function Upload({ preview }: Props) {
                     aria-label="项目"
                     className="w-full"
                   >
-                    <SelectValue placeholder="选择项目" />
+                    <SelectValue
+                      placeholder={active.length ? "选择项目" : "请先新建项目"}
+                    />
                   </SelectTrigger>
                   <SelectContent>
-                    {projects.map((p) => (
-                      <SelectItem key={p} value={p}>
-                        {p}
+                    {active.map((p) => (
+                      <SelectItem key={p.project_key} value={p.project_key}>
+                        {p.name}
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -236,7 +237,7 @@ export function Upload({ preview }: Props) {
             </FieldsForm>
           </section>
         </div>
-        <Warning text={error || catalog.error} />
+        <Warning text={error || projects.error || catalog.error} />
         <div className="upload-footer">
           <p>
             <Info />
@@ -263,7 +264,12 @@ export function Upload({ preview }: Props) {
           </Button>
         </div>
       </Card>
-      <HistoryList recent />
+      <HistoryList
+        recent
+        projectNames={
+          new Map(projects.rows.map((p) => [p.project_key, p.name]))
+        }
+      />
     </>
   );
 }

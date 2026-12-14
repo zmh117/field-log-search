@@ -36,7 +36,13 @@ export function Status({ row }: { row: Summary }) {
     </Badge>
   );
 }
-export function HistoryList({ recent = false }: { recent?: boolean }) {
+export function HistoryList({
+  recent = false,
+  projectNames,
+}: {
+  recent?: boolean;
+  projectNames?: Map<string, string>;
+}) {
   const [rows, setRows] = useState<Summary[]>([]);
   const [more, setMore] = useState(false);
   const [error, setError] = useState("");
@@ -113,7 +119,7 @@ export function HistoryList({ recent = false }: { recent?: boolean }) {
                 <TableCell>
                   <span className="project-name">
                     <FolderClosed />
-                    {r.project}
+                    {projectNames?.get(r.project_key) ?? r.project}
                   </span>
                   <span className="compact-time">
                     {formatTime(r.created).slice(5)}

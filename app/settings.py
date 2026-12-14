@@ -79,4 +79,15 @@ def setup():
             published INTEGER, preparing INTEGER);
           INSERT OR IGNORE INTO publication VALUES(1,0,0,0);
         """)
-        labels.setup(db, projects())
+        config = projects()
+        labels.setup(db, config)
+        db.execute("""CREATE TABLE IF NOT EXISTS projects(
+            project_key TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+            deleted INTEGER NOT NULL DEFAULT 0)""")
+        # Existing names are already part of the immutable log origin and SVN mapping.
+        db.executemany(
+            "INSERT OR IGNORE INTO projects(project_key, name) VALUES(?, ?)",
+            [(name, name) for name in config],
+        )
+        db.execute("""INSERT OR IGNORE INTO projects(project_key, name, deleted)
+                      SELECT DISTINCT project, project, 1 FROM batches""")

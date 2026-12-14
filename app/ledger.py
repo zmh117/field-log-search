@@ -6,7 +6,7 @@ import shutil
 from bisect import bisect_right
 from pathlib import Path
 
-from . import index, mes
+from . import index, mes, projects
 from . import settings as s
 
 HEAD = re.compile(
@@ -481,7 +481,7 @@ def batch_page(db, before, limit, project="", match="", file_args=()):
     args = []
     if project:
         conditions.append("b.project=?")
-        args.append(project)
+        args.append(projects.resolve(db, project))
     if before:
         conditions.append(
             "(b.created,b.id)<(SELECT created,id FROM batches WHERE id=?)"
@@ -493,10 +493,12 @@ def batch_page(db, before, limit, project="", match="", file_args=()):
         )
     where = "WHERE " + " AND ".join(conditions) if conditions else ""
     rows = db.execute(
-        f"""SELECT b.*, count(f.id) files, SUM(f.status='done') done,
+        f"""SELECT b.id, b.project project_key, COALESCE(p.name, b.project) project, b.created,
+                 count(f.id) files, SUM(f.status='done') done,
                  SUM(f.status IN ('failed','rejected')) failed,
                  SUM(f.status='preview') pending
           FROM (SELECT * FROM batches b {where} ORDER BY created DESC, id DESC LIMIT ?) b
+          LEFT JOIN projects p ON p.project_key=b.project
           LEFT JOIN files f ON f.batch=b.id
           GROUP BY b.id ORDER BY b.created DESC, b.id DESC""",
         (*args, *file_args, limit),
