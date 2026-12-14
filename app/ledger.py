@@ -6,7 +6,7 @@ import shutil
 from bisect import bisect_right
 from pathlib import Path
 
-from . import index
+from . import index, mes
 from . import settings as s
 
 HEAD = re.compile(
@@ -307,6 +307,7 @@ def ingest(db, row, path, at, seq=1):
                         }
                         if src:
                             doc.update(source_path=src[1], source_line=int(src[2]))
+                        doc.update(mes.analyze(body, doc["level"]))
                         yield "index", key, doc
                     valid_from = expires
                     i += 1

@@ -373,3 +373,102 @@ ledger.work_one()
         for bid in batches:
             hit = index.search(filters={"batches": bid})["hits"][0]
             self.assertEqual(ledger.read_raw(hit["version"])["text"], data.decode())
+
+    def test_business_timeline_has_scoped_side_effects(self):
+        data = b"""[2026-01-01 10:00:00 tid=-5] [INFO] ExecuteTaskCmd protocol. {"woCode":"WO31","taskId":42,"cmdParam":{"actualPosition":"Sheet3_D2"}}
+[2026-01-01 10:00:00.003 tid=8] [ERROR] another command
+[2026-01-01 10:00:00.010 tid=-5] [ERROR] UpdateVarValAfterAmend setValue FAILED, var_id = -1 - ../sample.cpp:5
+[2026-01-01 10:00:00.016 tid=-5] [INFO] CachedTrack::AddTrack succeed:
+[2026-01-01 10:00:00.020 tid=-5] [INFO] ExecuteCmd returnData. {"read_error":0,"value":""}
+[2026-01-01 10:00:00.030 tid=-5] [ERROR] outside
+[2026-01-01 10:00:01 tid=-5] [INFO] ExecuteTaskCmd protocol. {"wo_code":"WO32","taskId":42}
+[2026-01-01 10:00:02 tid=-5] [INFO] ExecuteTaskCmd protocol. {"wo_code":"WO33","taskId":43}
+[2026-01-01 10:00:02 tid=-5] [INFO] ExecuteCmd returnData. {"read_error":1}
+"""
+        first = self.stage(data, tags=["环境=生产"])
+        self.assertTrue(ledger.work_one())
+        dup = self.stage(data, tags=["环境=测试"])
+        self.assertTrue(ledger.work_one())
+        scope = dict(
+            woCode="WO31", task_id="42", actualPosition="Sheet3_D2", batches=first
+        )
+        hits = index.search(filters=scope, timeline=True, include_related=True)
+        (h,) = hits["hits"]
+        self.assertEqual(h["wo_code"], "WO31")
+        self.assertNotIn("preview", h)
+        self.assertEqual(h["related_status"], "response")
+        self.assertEqual([r["line"] for r in h["related"]], [3, 4, 5])
+        self.assertEqual(h["related"][-1]["value_state"], "empty")
+        self.assertEqual(
+            index.overview(filters={"read_error": "0", "value_state": "empty"})[
+                "total"
+            ],
+            1,
+        )
+        self.assertEqual(
+            index.search(filters=dict(scope, tags="环境=测试"))["total"], 0
+        )
+        self.assertEqual(
+            index.search(filters=dict(scope, batches=dup, task_id="43"))["total"], 0
+        )
+        self.assertEqual(
+            index.aggregate("工单号", filters={"taskId": "42"})["with_field"], 2
+        )
+        limited = index.search(
+            filters=scope,
+            until="2026-01-01T10:00:00.012+08:00",
+            timeline=True,
+            include_related=True,
+        )
+        self.assertEqual(len(limited["hits"][0]["related"]), 1)
+        r = index.search(
+            filters={"wo_code": "WO32"}, timeline=True, include_related=True
+        )["hits"][0]
+        self.assertEqual((r["related_status"], r["related"]), ("next_command", []))
+        with self.assertRaises(ValueError):
+            index.search(filters={"woCode": "A", "wo_code": "B"})
+
+    def test_anomalies_keep_rare_locations_and_separate_threads(self):
+        common = "[2026-01-01 10:00:00 tid=1] [ERROR] textTask:checkEquipCondition check not same - ../equip.cpp:555\n"
+        other = "[2026-01-01 10:00:00 tid=1] [ERROR] UpdateVarValAfterAmend setValue FAILED - ../equip.cpp:5792\n"
+        data = common * 4 + common.replace("tid=1", "tid=2") + other + common
+        self.stage(data.encode())
+        ledger.work_one()
+        report = index.anomalies()
+        major, rare = report["groups"]
+        self.assertEqual((major["count"], major["runs"], major["max_run"]), (6, 3, 4))
+        self.assertTrue(major["first_event"].endswith("+08:00"))
+        self.assertEqual(rare["source_line"], 5792)
+        self.assertEqual(index.anomalies(limit=1, rare_first=True)["groups"], [rare])
+        self.assertEqual(index.anomalies(filters={"source_line": "5792"})["total"], 1)
+        self.assertEqual(index.aggregate("error_type")["total"], 7)
+        with patch.object(index, "MAX_ERRORS", 3):
+            partial = index.anomalies()
+            self.assertTrue(partial["truncated"])
+            self.assertEqual((partial["total"], partial["scanned"]), (7, 3))
+
+    def test_backfill_reassembles_long_message_and_preserves_evidence(self):
+        data = (
+            b'[2026-01-01 10:00:00 tid=3] [INFO] ExecuteTaskCmd protocol. {"padding":"'
+            + b"a" * 13800
+            + b'","woCode":"WO42","taskId":42}\n'
+        )
+        bid = self.stage(data)
+        ledger.work_one()
+        before = index.search(filters={"wo_code": "WO42"})
+        self.assertEqual(before["total"], 1)
+        index.request(
+            "POST",
+            f"/{index.INDEX}/_update_by_query?refresh=true",
+            json={
+                "script": {
+                    "source": "ctx._source.remove('wo_code');ctx._source.remove('mes_version')"
+                }
+            },
+        )
+        index.restore_analysis()
+        index.restore_analysis()
+        self.assertEqual(index.search(filters={"wo_code": "WO42"}), before)
+        self.assertEqual(
+            ledger.read_raw(self.status(bid)["version"])["text"], data.decode()
+        )

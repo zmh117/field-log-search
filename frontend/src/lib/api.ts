@@ -20,6 +20,11 @@ export type LogFile = {
 };
 export type Detail = Batch & { files: LogFile[] };
 export type Hit = {
+  wo_code?: string;
+  task_id?: string;
+  actual_position?: string;
+  station?: string;
+  sub_type?: string;
   level: string;
   process: string;
   instance: string;

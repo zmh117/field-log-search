@@ -68,15 +68,27 @@ codex mcp add field-opensearch --url http://127.0.0.1:18760/opensearch/mcp
 | --- | --- | --- |
 | `list_import_batches` | `{"shop":"观澜001","tags":"环境=生产","limit":5}` | 按上传时间倒序返回整批进度、最多三组匹配的文件标签。用 `next` 作为下一页的 `before`。历史批次可能已过期或尚未导入。 |
 | `get_log_overview` | `{"filters":{"batches":"批次号"}}` | 查询可见记录总数、正文时间范围、无时间记录数、错误数、级别和前十个进程。 |
+| `get_log_anomalies` | `{"filters":{"shop":"观澜001"},"rare_first":true}` | 按打印位置、级别和模板合并重复错误。优先查看低频异常时打开 `rare_first`。 |
 | `aggregate_logs` | `{"group_by":"tag:基地","filters":{"shop":"观澜001","tags":"环境=生产"}}` | 按自定义标签分组。车间用 `shop`，进程用 `process`，错误类型用 `error_type`。每组内同一条记录只计一次，跨组可能重叠。 |
 | `search_logs` | `{"terms":["GetLastErr","Duplicate"],"filters":{"shop":"观澜001","tags":["环境=生产","基地=深圳"]},"limit":10}` | 任一关键词字面命中，返回匹配的 `batch_id`、标签、版本、行号和片段。空关键词列表可只按字段筛选。 |
 | `get_log_timeline` | `{"filters":{"batches":"批次号","process":["run","cfg"]},"since":"2026-12-02T08:00:00+08:00","until":"2026-12-02T08:05:00+08:00"}` | 按正文时间合并多个进程，跳过无时间记录。同一时间的排列只用于稳定翻页。 |
 | `get_log_context` | `{"version":"版本号","line":903,"before":2,"after":3}` | 定位行号所属记录，前后各最多 10 条，保留多行记录边界。只读指定版本尚未到期的内容。 |
 | `read_log` | `{"version":"版本号","line":903,"count":20}` | 查看原文，预览标注 `truncated` 时可从该记录起始行读起。继续读时传回 `next.line`、`next.offset`。 |
 
-总览、分组、搜索和时间线共用 `filters`、`terms`、`since` 和 `until`。批次用 `batches` 传一个编号，进程列表取任一，标签列表须全部匹配。搜索和时间线用 `next` 作为下一页的 `after`。错误数统计 ERROR、FATAL、CRITICAL。`error_type` 按正文关键词依次归为唯一键冲突、死锁、超时、连接异常、未分类。根因需结合上下文与源码核实。
+总览、分组、异常、搜索和时间线共用 `filters`、`terms`、`since` 和 `until`。批次用 `batches` 传一个编号，进程列表取任一，标签列表须全部匹配。搜索和时间线用 `next` 作为下一页的 `after`。错误数统计 ERROR、FATAL、CRITICAL。根因需结合上下文与源码核实。
 
 `search_code` 需要项目、修订号和搜索词。多个代码源时传 `source_name`。从日志查类似 `../../src/DbHandle.cpp` 的路径时设置 `names_only=true`，再用返回的路径与修订调用 `read_code`。正则搜索需显式指定 `regex=true`。
+
+### 按工单与任务核对现场操作
+
+工作台的「查询日志」支持按工单号、任务 ID、表单位置和工位精确筛选。工单号来自正文的 `woCode`、`wo_code` 或明确的 SQL 工单条件等，独立于上传标签。字段冲突、列表中的候选工单、表连接中的列名不会自动分配给整条记录。字段缺失时仍可查字面关键词。升级应用首次启动，系统会对保留期内的索引补充字段。完成前健康检查会等待，无需重新上传原文。
+
+1. 先按工单找同时出现的任务。调用 `aggregate_logs`，传 `{"group_by":"task_id","filters":{"project":"示例项目","wo_code":"WO001"}}`。分组的 `total` 是筛选范围内记录数，`with_field` 是含该业务字段的记录数。筛选值用字符串，保留前导零。
+2. 然后以同一项目、车间、时间范围内的任务和控件串联操作。例如 `get_log_timeline` 传 `{"filters":{"project":"示例项目","task_id":"42","actual_position":"Sheet6_H17"},"include_related":true}`。同时指定工单号会要求直接命中记录也明确包含该工单号。只在邻近行出现的工单号不会写回当前记录。
+3. 精简时间线最多每页 10 个命中。命令请求的 `related` 提供同一分卷、同线程、时间窗内最多 30 秒的后续事件，保留批次和标签范围。遇到响应、下一个命令、冲突对象或数量上限即停止。关联事件单独展示，不计为直接命中，也不证明因果。按 `evidence` 的版本和行号调用 `get_log_context` 或 `read_log` 核对。
+4. 查看 `get_log_anomalies` 的 `count`、连续段数 `runs`、最长连续段 `max_run` 和样例 `evidence`。只有同分卷同线程的相邻原文才合为一段。一次最多分析 20,000 条，返回最多 25 组。`scanned < total` 时缩小范围，`truncated` 表示有记录或分组未展示。错误分类依据已知日志模式，未识别的消息保留归一化模板。
+
+其余可筛选或分组字段包括操作 `sub_type`、控件 `tag_id`、工位 `station`、持锁工位 `lock_station`、变量 `var_id`、设备点位 `tag_code`、事件 `event`、打印位置 `source_path` 与 `source_line`、错误类型 `error_type`、错误模板 `log_template`。核对返回值时分别统计 `rw_error_code`、`error_code` 和 `read_error`。日志提示中的 `err_code` 单列，避免把提示和响应合计。可用 `{"group_by":"value_state","filters":{"read_error":"0"}}` 区分空值 `empty`、缺失 `missing` 和有值 `present`。
 
 ### 官方 MCP 的组合查询
 
@@ -131,6 +143,20 @@ FIELD_PORT=18761 docker compose -p field-restore up -d --no-build --wait
 恢复后打开备份前保存的批次链接，在恢复地址查询同一条记录并核对分卷版本、行号与正文。回退应用版本时恢复相同时间点的程序、配置与两份卷，检查完历史引用再开放内网入口。
 
 ## 验证
+
+### 对比两版 MCP
+
+在本地测试环境安装 `tiktoken==0.12.0`。使用同一份索引和相同参数，在升级前后分别执行 `scripts/compare_mcp.py before` 与 `scripts/compare_mcp.py after`。测试不写入日志。分词器首次使用会下载公开词表，日志文本在本地计数。示例参数需替换为实际存在的任务、表单位置和工单。
+
+```sh
+python scripts/compare_mcp.py after --project 示例项目 --shop 一车间 \
+  --task 42 --cell Sheet6_H17 --work-order WO001 \
+  --since 2026-12-02T23:22:50+08:00 --until 2026-12-02T23:23:40+08:00
+```
+
+脚本重放本项目四分卷样本的固定问题。按项目和车间统计全部 ERROR 打印位置、连续次数和接口返回分布，指定时间窗只作用于后两项业务追踪。先核对两次输出的 `answers`，包括证据引用摘要，再比较 `budget` 和 `total`。旧版通过分页取回记录后在客户端汇总，新版在服务端分组。使用 `o200k_base` 计数工具名、参数和返回文本，不含握手、工具定义、推理、对话历史及最终回复。毫秒数为串行工具调用耗时之和。脚本的旧版解析针对该样本的日志格式，不能据此估算任意查询或实际账单。
+
+### 自动化回归
 
 ```sh
 docker compose run --rm --no-deps -v "./tests:/srv/field/tests:ro" -v "./logs:/srv/field/logs:ro" app python -m unittest discover -s tests -v

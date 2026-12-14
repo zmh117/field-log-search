@@ -1,10 +1,10 @@
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import httpx
 
-from . import settings as s
+from . import mes, settings as s
 
 URL = os.getenv("SEARCH_URL", "http://127.0.0.1:19228").rstrip("/")
 INDEX = "field-records-v1"
@@ -100,13 +100,16 @@ DELIVERIES = {
 
 
 def initialize():
+    extra = {k: {"type": "keyword", "ignore_above": 512} for k in mes.KEYS}
+    extra.update(deliveries=DELIVERIES, mes_version={"type": "integer"})
     if client.head("/" + INDEX).status_code == 200:
         mapping = request("GET", f"/{INDEX}/_mapping")[INDEX]["mappings"]
-        if "deliveries" not in mapping["properties"]:
+        missing = {k: v for k, v in extra.items() if k not in mapping["properties"]}
+        if missing:
             request(
                 "PUT",
                 f"/{INDEX}/_mapping",
-                json={"properties": {"deliveries": DELIVERIES}},
+                json={"properties": missing},
             )
         return
     keywords = (
@@ -147,7 +150,7 @@ def initialize():
     fields.update(
         message={"type": "wildcard"},
         preview={"type": "text", "index": False},
-        deliveries=DELIVERIES,
+        **extra,
     )
     request(
         "PUT",
@@ -195,9 +198,68 @@ def instant(ts):
     return int(ts * 1000)
 
 
+OVERLAP = 256
+
+
 def parts(message):
     # Limit the Lucene term size and overlap enough for the maximum accepted literal.
-    return [message[i : i + 7000] for i in range(0, len(message), 6744)] or [""]
+    return [message[i : i + 7000] for i in range(0, len(message), 7000 - OVERLAP)] or [
+        ""
+    ]
+
+
+def restore_analysis():
+    """Backfill retained versions in bounded batches. OpenSearch updates only derived fields."""
+    scope = {
+        "bool": {
+            "filter": [
+                {"term": {"retired": FOREVER}},
+                {"range": {"expires": {"gt": "now"}}},
+            ],
+            "must_not": [{"term": {"mes_version": mes.VERSION}}],
+        }
+    }
+    page = request(
+        "POST",
+        f"/{INDEX}/_search?scroll=3m",
+        json={
+            "query": scope,
+            "sort": ["_doc"],
+            "size": 500,
+            "_source": ["message", "level"],
+        },
+    )
+    scroll = page.get("_scroll_id")
+
+    def updates():
+        nonlocal page, scroll
+        while page["hits"]["hits"]:
+            for hit in page["hits"]["hits"]:
+                source = hit["_source"]
+                chunks = source["message"]
+                text = chunks[0] + "".join(chunk[OVERLAP:] for chunk in chunks[1:])
+                yield "update", hit["_id"], {"doc": mes.analyze(text, source["level"])}
+            page = request(
+                "POST", "/_search/scroll", json={"scroll_id": scroll, "scroll": "3m"}
+            )
+            scroll = page["_scroll_id"]
+
+    try:
+        if page["hits"]["hits"]:
+            bulk(updates())
+    finally:
+        if scroll:
+            request("DELETE", "/_search/scroll", json={"scroll_id": [scroll]})
+
+
+def normalize(filters):
+    out = {}
+    for field, value in (filters or {}).items():
+        field = mes.NAMES.get(field.lower(), field)
+        if field in out and out[field] != value:
+            raise ValueError("同一筛选字段指定了不同的值")
+        out[field] = value
+    return out
 
 
 def requested_tags(filters):
@@ -218,23 +280,13 @@ def delivery_query(filters):
 
 
 def query(terms=(), filters=None, since=None, until=None):
+    filters = normalize(filters)
     terms = [t for t in terms if t]
     if len(terms) > 20 or any(len(t) > 256 for t in terms):
         raise ValueError("每次最多 20 个关键词，每词最多 256 字符")
     fs = []
     for field, value in (filters or {}).items():
-        if field not in {
-            "project",
-            "shop",
-            "tags",
-            "batches",
-            "process",
-            "instance",
-            "level",
-            "file",
-            "tid",
-            "source_path",
-        }:
+        if field not in GROUPS | {"tags", "batches"}:
             raise ValueError("不支持的筛选字段")
         if field == "tags":
             continue
@@ -295,12 +347,14 @@ def search(
     until=None,
     *,
     timeline=False,
+    include_related=False,
 ):
+    filters = normalize(filters)
     terms = [t for t in terms if t]
     scope = query(terms, filters, since, until)
     if timeline:
         scope["bool"]["filter"].append({"exists": {"field": "event_time"}})
-    count = min(max(int(limit), 1), 50)
+    count = min(max(int(limit), 1), 10 if include_related else 50)
     body = {
         "size": count + 1,
         "track_total_hits": True,
@@ -312,7 +366,10 @@ def search(
             {"record_id": "asc"},
         ],
     }
-    body["_source"] = {"excludes": ["batches", "tags"] + ([] if terms else ["message"])}
+    body["_source"] = {
+        "excludes": ["batches", "tags"]
+        + ([] if terms and not include_related else ["message"])
+    }
     if after:
         body["search_after"] = after
     found = request("POST", "/" + ALIAS + "/_search", json=body)["hits"]
@@ -335,13 +392,21 @@ def search(
         if len(matches) > 1:
             doc["matching_deliveries"] = len(matches)
         chunks = doc.pop("message", [])
-        if terms:
+        if terms and not include_related:
             for piece in chunks:
                 pos = min((piece.find(t) for t in terms if t in piece), default=-1)
                 if pos >= 0:
                     doc["preview"] = piece[max(0, pos - 60) : pos + 240]
                     break
+        if (
+            timeline
+            and include_related
+            and doc.get("event") == "命令请求"
+            and doc.get("tid")
+        ):
+            doc["related"], doc["related_status"] = related_events(doc, filters, until)
         for key in (
+            "mes_version",
             "valid_from",
             "expires",
             "gen",
@@ -354,23 +419,28 @@ def search(
         ):
             doc.pop(key, None)
         if timeline:
-            doc = {
-                k: doc[k]
-                for k in (
-                    "event_time",
-                    "project",
-                    "shop",
-                    "process",
-                    "instance",
-                    "level",
-                    "tid",
-                    "preview",
-                    "evidence",
-                    "line",
-                    "version",
-                    "batch_id",
-                )
-            }
+            keys = (
+                "event_time",
+                "project",
+                "shop",
+                "process",
+                "instance",
+                "level",
+                "tid",
+                "preview",
+                "evidence",
+                "line",
+                "version",
+                "batch_id",
+                "related",
+                "related_status",
+                "source_line",
+                "source_path",
+            )
+            doc = {k: v for k, v in doc.items() if k in keys or k in mes.KEYS}
+            if include_related:
+                # Only expose evidence coordinates and structured fields in the compact view.
+                doc.pop("preview", None)
         length = len(json.dumps(doc, ensure_ascii=False).encode())
         if hits and used + length > 20000:
             break
@@ -385,7 +455,7 @@ def search(
     }
 
 
-ERROR_LEVELS = {"terms": {"level": ["ERROR", "FATAL", "CRITICAL"]}}
+ERROR_LEVELS = {"terms": {"level": list(mes.ERRORS)}}
 GROUPS = {
     "project",
     "shop",
@@ -395,7 +465,8 @@ GROUPS = {
     "tid",
     "file",
     "source_path",
-}
+    "source_line",
+} | mes.KEYS
 
 
 def summary(scope, aggs):
@@ -448,58 +519,13 @@ def overview(terms=(), filters=None, since=None, until=None):
     }
 
 
-def error_groups():
-    # Explicit priority makes counts disjoint even for a timeout during a connection failure.
-    rules = {
-        "唯一键冲突": ["duplicate entry", "duplicate key", "唯一键冲突"],
-        "死锁": ["deadlock", "死锁"],
-        "超时": ["timeout", "timed out", "超时"],
-        "连接异常": ["connection refused", "connection reset", "连接失败", "连接断开"],
-    }
-    result = {}
-    earlier = []
-    for name, words in rules.items():
-        hit = {
-            "bool": {
-                "should": [
-                    {
-                        "wildcard": {
-                            "message": {
-                                "value": "*" + word + "*",
-                                "case_insensitive": True,
-                            }
-                        }
-                    }
-                    for word in words
-                ]
-            }
-        }
-        result[name] = {"bool": {"filter": [hit], "must_not": earlier.copy()}}
-        earlier.append(hit)
-    return {
-        "filters": {
-            "filters": result,
-            "other_bucket_key": "未分类",
-            "other_bucket": True,
-        }
-    }
-
-
 def aggregate(group_by, terms=(), filters=None, since=None, until=None, limit=10):
     limit = max(1, min(limit, 25))
     scope = query(terms, filters, since, until)
-    if group_by == "error_type":
+    group_by = mes.NAMES.get(group_by.lower(), group_by)
+    if group_by in ("error_type", "log_template"):
         scope["bool"]["filter"].append(ERROR_LEVELS)
-        total, a = summary(scope, {"groups": error_groups()})
-        rows = sorted(
-            (
-                {"key": k, "count": b["doc_count"]}
-                for k, b in a["groups"]["buckets"].items()
-                if b["doc_count"]
-            ),
-            key=lambda row: (-row["count"], row["key"]),
-        )
-    elif group_by in GROUPS:
+    if group_by in GROUPS:
         total, a = summary(
             scope, {"groups": {"terms": {"field": group_by, "size": limit + 1}}}
         )
@@ -540,6 +566,191 @@ def aggregate(group_by, terms=(), filters=None, since=None, until=None, limit=10
     return {
         "group_by": group_by,
         "total": total,
+        **(
+            {
+                "with_field": sum(r["count"] for r in rows)
+                + a["groups"]["sum_other_doc_count"]
+            }
+            if group_by in mes.KEYS
+            else {}
+        ),
         "groups": page,
         "truncated": len(rows) > len(page),
+    }
+
+
+def record_fields(hit):
+    row = {k: v[0] for k, v in hit["fields"].items()}
+    if row.get("event_time"):
+        row["event_time"] = (
+            datetime.fromisoformat(row["event_time"].replace("Z", "+00:00"))
+            .astimezone(s.ZONE)
+            .isoformat(timespec="milliseconds")
+        )
+    return row
+
+
+def related_events(doc, filters, until):
+    """Find nearby evidence, without attributing it to the command in the stored index."""
+    fixed = {k: v for k, v in filters.items() if k in ("batches", "tags")}
+    start = doc["event_time"]
+    end = (datetime.fromisoformat(start) + timedelta(seconds=30)).isoformat()
+    scope = query(filters=fixed, since=start, until=end)
+    fs = scope["bool"]["filter"]
+    fs.extend(
+        [
+            {"term": {"gen": doc["gen"]}},
+            {"term": {"tid": doc["tid"]}},
+            {"range": {"line": {"gt": doc["line"]}}},
+            {"exists": {"field": "event"}},
+        ]
+    )
+    if until:
+        fs.append({"range": {"event_time": {"lte": until}}})
+    fields = sorted(
+        mes.KEYS
+        | {
+            "line",
+            "last_line",
+            "event_time",
+            "level",
+            "evidence",
+            "source_line",
+            "source_path",
+        }
+    )
+    result = request(
+        "POST",
+        f"/{ALIAS}/_search",
+        json={
+            "size": 201,
+            "query": scope,
+            "sort": [{"line": "asc"}],
+            "_source": False,
+            "docvalue_fields": fields,
+        },
+    )
+    events = []
+    last_line = None
+    for hit in result["hits"]["hits"]:
+        r = record_fields(hit)
+        if r["event"] == "命令请求":
+            return events, "next_command"
+        if any(
+            r.get(k) and doc.get(k) and r[k] != doc[k]
+            for k in ("task_id", "actual_position", "wo_code")
+        ):
+            return events, "different_object"
+        if (
+            events
+            and last_line == r["line"] - 1
+            and events[-1]["event"] == r["event"]
+            and events[-1].get("log_template") == r.get("log_template")
+            and events[-1].get("source_path") == r.get("source_path")
+            and events[-1].get("source_line") == r.get("source_line")
+            and r["level"] in mes.ERRORS
+        ):
+            events[-1]["repeat"] = events[-1].get("repeat", 1) + 1
+        else:
+            if len(events) >= 10:
+                return events, "limit"
+            events.append(r)
+        last_line = r["last_line"]
+        if r["event"] == "命令返回":
+            return events, "response"
+    return events, "limit" if len(result["hits"]["hits"]) >= 201 else "no_response"
+
+
+MAX_ERRORS = 20000
+
+
+def anomalies(
+    terms=(), filters=None, since=None, until=None, limit=20, rare_first=False
+):
+    """Read only indexed coordinates and templates. A gap in physical lines breaks a run."""
+    scope = query(terms, filters, since, until)
+    scope["bool"]["filter"].append(ERROR_LEVELS)
+    columns = [
+        "source_path",
+        "source_line",
+        "log_template",
+        "error_type",
+        "event_time",
+        "level",
+        "tid",
+        "last_line",
+        "evidence",
+    ]
+    body = {
+        "query": scope,
+        "_source": False,
+        "docvalue_fields": columns,
+        "sort": [{"gen": "asc"}, {"line": "asc"}, {"record_id": "asc"}],
+        "track_total_hits": True,
+    }
+    groups = {}
+    scanned = 0
+    previous = None
+    while scanned < MAX_ERRORS:
+        body["size"] = min(1000, MAX_ERRORS - scanned)
+        hits = request("POST", f"/{ALIAS}/_search", json=body)["hits"]
+        if not scanned:
+            total = hits["total"]["value"]
+        if not hits["hits"]:
+            break
+        for hit in hits["hits"]:
+            r = record_fields(hit)
+            gen, line, _ = hit["sort"]
+            signature = (
+                r.get("source_path"),
+                r.get("source_line"),
+                r["log_template"],
+                r["level"],
+            )
+            if signature not in groups:
+                groups[signature] = {
+                    "source_path": signature[0],
+                    "source_line": signature[1],
+                    "template": signature[2],
+                    "level": signature[3],
+                    "error_type": r["error_type"],
+                    "count": 0,
+                    "runs": 0,
+                    "max_run": 0,
+                    "first_event": None,
+                    "last_event": None,
+                    "evidence": r["evidence"],
+                }
+            group = groups[signature]
+            if previous != (signature, gen, r.get("tid"), line):
+                group["runs"] += 1
+                run = 0
+            run += 1
+            group["max_run"] = max(group["max_run"], run)
+            group["count"] += 1
+            previous = (signature, gen, r.get("tid"), r["last_line"] + 1)
+            stamp = r.get("event_time")
+            if stamp:
+                if not group["first_event"] or stamp < group["first_event"]:
+                    group.update(first_event=stamp, evidence=r["evidence"])
+                if not group["last_event"] or stamp > group["last_event"]:
+                    group["last_event"] = stamp
+            scanned += 1
+        if scanned >= total:
+            break
+        body["search_after"] = hits["hits"][-1]["sort"]
+        body["track_total_hits"] = False
+    rows = sorted(
+        groups.values(),
+        key=lambda g: (g["count"] if rare_first else -g["count"], g["template"]),
+    )
+    page = rows[: max(1, min(limit, 25))]
+    while len(page) > 1 and len(json.dumps(page, ensure_ascii=False).encode()) > 20000:
+        page.pop()
+    return {
+        "total": total,
+        "scanned": scanned,
+        "group_count": len(rows),
+        "groups": page,
+        "truncated": len(page) < len(rows) or scanned != total,
     }

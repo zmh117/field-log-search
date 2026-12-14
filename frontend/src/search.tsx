@@ -26,11 +26,18 @@ import {
 import { useCatalog, Combo, FieldsForm } from "./labels";
 import { Busy, Title, Warning } from "./shared";
 
+const businessFields = {
+  wo_code: "工单号",
+  task_id: "任务 ID",
+  actual_position: "表单位置",
+  station: "工位",
+};
 const filters = {
   project: "项目",
   process: "进程",
   instance: "实例",
   batches: "上传批次",
+  ...businessFields,
 };
 type Form = {
   q: string;
@@ -165,14 +172,14 @@ export function Logs({ params }: { params: URLSearchParams }) {
                       label={label}
                       placeholder="全部项目"
                       values={projects}
-                      value={form.filters[k]}
+                      value={form.filters[k] || ""}
                       onChange={set}
                     />
                   ) : (
                     <Input
                       id={"f-" + k}
                       placeholder="不限"
-                      value={form.filters[k]}
+                      value={form.filters[k] || ""}
                       onChange={(e) => set(e.target.value)}
                     />
                   )}
@@ -258,6 +265,19 @@ export function Logs({ params }: { params: URLSearchParams }) {
                   {formatTime(h.event_time)}
                 </time>
               </div>
+              {(h.wo_code || h.task_id || h.actual_position || h.station || h.sub_type) && (
+                <div className="flex flex-wrap gap-x-5 gap-y-1 text-sm">
+                  {Object.entries({ ...businessFields, sub_type: "操作" }).map(([key, label]) => {
+                    const value = h[key as keyof typeof businessFields | "sub_type"];
+                    return value && (
+                      <span key={key} className="break-all">
+                        <span className="mr-2 text-muted-foreground">{label}</span>
+                        {value}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
               {!!h.tags?.length && (
                 <div className="flex flex-wrap gap-1.5">
                   {h.tags.map((t) => (

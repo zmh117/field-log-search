@@ -24,9 +24,12 @@ mcp = FastMCP(
     streamable_http_path="/",
     instructions=(
         "先用 list_import_batches、list_labels 确认范围，调用 get_log_overview 看时间和错误分布。"
-        "aggregate_logs 分组统计，search_logs 定位，get_log_timeline 串联进程，"
+        "get_log_anomalies 合并重复报错，aggregate_logs 分组统计，search_logs 定位，get_log_timeline 串联进程，"
         "get_log_context 查看相邻记录，read_log 按版本回读原文。代码查询要求 SVN 修订号。"
         "检索筛选字段 project/shop/tags/batches/process/instance/file/level/tid/source_path。"
+        "MES 精确筛选和聚合支持 wo_code（工单号）、task_id、sub_type、actual_position、tag_id、station、lock_station、"
+        "var_id、tag_code、rw_error_code、read_error、error_code、err_code、value_state、event、source_line、error_type、log_template。"
+        "筛选值传字符串。只匹配记录内明确出现的字段。任务和控件时间线可带 include_related=true 查看同线程后续事件。"
         "车间用 shop，批次编号用 batches，process 列表取任一。tags 列表要求同一次文件交付全部匹配。"
         "如用官方 SearchIndexTool 组合筛选批次与标签，须在同一个 nested 查询下匹配 deliveries.batch 和 deliveries.tags。"
     ),
@@ -82,6 +85,24 @@ async def get_log_overview(
 
 
 @mcp.tool()
+async def get_log_anomalies(
+    filters: Filters | None = None,
+    terms: list[str] | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    limit: int = 20,
+    rare_first: bool = False,
+) -> dict:
+    """按打印位置、级别、模板汇总 ERROR/FATAL/CRITICAL，含样例 evidence（版本/行号）、首末时间。
+    同分卷同线程原文行相邻才合为一段。runs 是连续段数，max_run 是最长段记录数。rare_first 优先低频。
+    最多返回 25 组，最多分析 20000 条。truncated 时缩小时间或来源范围。业务返回码另用 aggregate_logs。
+    """
+    return await asyncio.to_thread(
+        index.anomalies, terms or [], filters, since, until, limit, rare_first
+    )
+
+
+@mcp.tool()
 async def aggregate_logs(
     group_by: str,
     filters: Filters | None = None,
@@ -91,7 +112,8 @@ async def aggregate_logs(
     limit: int = 10,
 ) -> dict:
     """按 search_logs 条件分组，最多 25 组。车间用 shop。支持 project/process/instance/level/tid/file/source_path/batches/tags 或 tag:环境 等标签名。
-    error_type 仅对错误级别按正文关键词粗分唯一键冲突、死锁、超时、连接异常、未分类，不能视为根因。
+    也可按 wo_code（工单号）、task_id、actual_position、sub_type、station、source_line 等字段分组。
+    error_type 和 log_template 限错误级别。返回码按 rw_error_code、error_code、read_error 分组，value_state 区分 empty/missing/present。
     每组按不同日志记录计数，同一记录可属于多个标签或批次。
     """
     return await asyncio.to_thread(
@@ -117,12 +139,23 @@ async def get_log_timeline(
     until: str | None = None,
     limit: int = 20,
     after: list | None = None,
+    include_related: bool = False,
 ) -> dict:
     """按正文时间升序串联进程。与 search_logs 共用筛选，process 可传多个进程，排除没有时间的记录。
     since/until 传带时区的 ISO 8601，next 原样传回 after。相同时间只保证稳定顺序。
+    可按 wo_code、task_id、actual_position、station、tag_id 等筛选。include_related 返回精简字段，命令请求附带同分卷同线程 30 秒内的相关事件。
+    related 是上下文，不计入直接命中数。遇到下一命令、不同对象或返回即停止。每页至多 10 条命中，每条至多 10 组关联事件。
     """
     return await asyncio.to_thread(
-        index.search, terms or [], filters, limit, after, since, until, timeline=True
+        index.search,
+        terms or [],
+        filters,
+        limit,
+        after,
+        since,
+        until,
+        timeline=True,
+        include_related=include_related,
     )
 
 
@@ -255,6 +288,7 @@ async def lifespan(app):
     await asyncio.to_thread(index.initialize)
     await asyncio.to_thread(ledger.synchronize)
     await asyncio.to_thread(ledger.restore_deliveries)
+    await asyncio.to_thread(index.restore_analysis)
     stop = threading.Event()
     worker = threading.Thread(target=background, args=(stop,), daemon=True)
     worker.start()
