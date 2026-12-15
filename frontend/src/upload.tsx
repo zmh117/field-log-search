@@ -243,7 +243,7 @@ export function Upload({ preview }: Props) {
         <div className="upload-footer">
           <p>
             <Info />
-            预览时可按目录或单个文件调整车间和标签
+            只需选择项目，其他信息均可留空
           </p>
           <Button
             id="preview-btn"

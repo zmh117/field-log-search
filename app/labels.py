@@ -188,10 +188,12 @@ def edit(db, name, value, *, remove, project="", environment="", base=""):
 
 
 def prepare(item, groups):
-    shop = clean_value(SHOP, item.shop)
-    fields = {SHOP: shop}
+    shop = (item.shop or "").strip()
+    fields = {SHOP: clean_value(SHOP, shop)} if shop else {}
     tags = {t.strip() for t in item.tags if t.strip()}
     for name, raw in item.labels.items():
+        if not raw.strip():
+            continue
         if name == SHOP or name not in groups:
             raise ValueError(f"标签「{name}」不可用，请在标签管理中检查后重试")
         value = clean_value(name, raw)

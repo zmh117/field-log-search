@@ -473,7 +473,7 @@ export function ManageLabels({
                 </span>
                 {name === "车间" ? (
                   <span className="text-xs text-muted-foreground">
-                    归属必填
+                    上传时选填
                   </span>
                 ) : (
                   <Button

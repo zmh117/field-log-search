@@ -464,7 +464,7 @@ def batch(bid: str):
 
 class Assignment(BaseModel):
     id: str
-    shop: str
+    shop: str | None = None
     labels: dict[str, str] = Field(default_factory=dict, max_length=25)
     tags: list[str] = Field(default_factory=list, max_length=25)
     source_hint: str = Field(default="", max_length=250)

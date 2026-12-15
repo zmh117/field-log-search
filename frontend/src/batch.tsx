@@ -47,12 +47,12 @@ function summarize(fields: Fields) {
   return [
     环境,
     基地,
-    shop || "待指定车间",
+    shop,
     ...Object.entries(labels).map(([k, v]) => k + "=" + v),
     tags,
   ]
     .filter(Boolean)
-    .join(" · ");
+    .join(" · ") || "设置车间和标签（可选）";
 }
 function assignment(f: LogFile, fields: Fields, source: string) {
   const { 车间: shop, 文件标签: free, ...labels } = filled(fields);
@@ -64,7 +64,6 @@ function assignment(f: LogFile, fields: Fields, source: string) {
         .filter(Boolean),
     ),
   );
-  if (!shop) throw Error("请为 " + f.path + " 指定车间");
   if (
     tags.length + Object.keys(labels).length > 25 ||
     tags.some((t) => Array.from(t).length > 80)
@@ -193,7 +192,7 @@ export function BatchPage({ id, initial }: { id: string; initial: Fields }) {
     for (const f of matches)
       next[f.id] = mergeFields(updates[f.id] || defaults, patch);
     setUpdates(next);
-    setNote("已应用到 " + matches.length + " 个文件，请核对车间。");
+    setNote("已应用到 " + matches.length + " 个文件。");
     setBulk({});
     setError("");
   }
@@ -263,7 +262,7 @@ export function BatchPage({ id, initial }: { id: string; initial: Fields }) {
         </div>
         {!!pending.length && (
           <p className="text-sm text-muted-foreground">
-            每份文件须指定车间。新输入的车间和标签值会在确认导入后供团队选择。
+            可直接确认导入，也可按目录或逐个文件设置车间和标签。
           </p>
         )}
         <Warning text={error || catalog.error} />
@@ -342,9 +341,9 @@ export function BatchPage({ id, initial }: { id: string; initial: Fields }) {
                   {f.kind || state[f.status]}
                 </Badge>
               </div>
-              {f.shop && (
+              {(f.shop || f.tags.length > 0) && (
                 <p className="mt-2 break-all text-muted-foreground">
-                  {[f.shop, ...f.tags].join(" · ")}
+                  {[f.shop, ...f.tags].filter(Boolean).join(" · ")}
                 </p>
               )}
               {(f.error || f.note) && (

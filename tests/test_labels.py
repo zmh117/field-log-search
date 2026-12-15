@@ -124,16 +124,53 @@ class SharedLabels(unittest.TestCase):
         self.a.post("/api/labels", json={"name": "产线"}).raise_for_status()
         self.assertEqual(list_labels()["产线"], [])
 
+    def test_project_is_the_only_required_assignment(self):
+        for project in (None, "", "不存在"):
+            response = self.a.post(
+                "/api/batches",
+                data={} if project is None else {"project": project},
+                files={"files": ("test.log", b"test\n")},
+            )
+            self.assertIn(response.status_code, (400, 422))
+
+        path, files = self.preview(self.a, "乙", count=4)
+        items = [
+            {"id": files[0]["id"]},
+            {"id": files[1]["id"], "shop": "  ", "labels": {"环境": "", "基地": " "}},
+            {"id": files[2]["id"], "labels": {"环境": "测试"}, "tags": ["排查"]},
+            {"id": files[3]["id"], "shop": "一车间"},
+        ]
+        self.assertEqual(
+            self.a.post(path + "/confirm", json=items[:-1]).status_code, 400
+        )
+        self.assertEqual(
+            self.a.post(path + "/confirm", json=items).json(), {"queued": 4}
+        )
+        rows = self.b.get(path).json()["files"]
+        self.assertEqual([r["shop"] for r in rows], ["", "", "", "一车间"])
+        self.assertEqual([r["tags"] for r in rows[:2]], [[], []])
+        self.assertCountEqual(rows[2]["tags"], ["环境=测试", "排查"])
+        self.assertEqual(
+            list_labels("乙"), {"环境": ["测试"], "基地": [], "车间": ["一车间"]}
+        )
+        self.assertEqual(list_projects()["乙"]["workshops"], ["一车间"])
+        with s.database() as db:
+            self.assertFalse(
+                db.execute(
+                    "SELECT 1 FROM locations WHERE project_key='乙' AND environment='' AND base='' AND shop=''"
+                ).fetchone()
+            )
+
     def test_invalid_and_stale_assignments_are_atomic(self):
         path, (a, b) = self.preview(self.a, count=2)
         self.remove(name="环境").raise_for_status()
         first = {"id": a["id"], "shop": "新车间", "labels": {"基地": "甲"}}
         for invalid in [
-            {"shop": " "},
+            {"shop": "一\n车间"},
             {"shop": "甲" * 81},
             {"labels": {"环境": "测试"}},
             {"labels": {"车间": "乙"}},
-            {"labels": {"基地": "  "}},
+            {"labels": {"基地": "甲\n乙"}},
             {"tags": ["x" * 81]},
             {"tags": list(map(str, range(25)))},
         ]:

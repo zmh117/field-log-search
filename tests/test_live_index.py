@@ -265,6 +265,57 @@ class IndexIntegration(unittest.TestCase):
             self.assertEqual(raw["text"], body.decode())
         self.assertEqual(versions[0], versions[1])
 
+    def test_project_only_import_and_reuse_keep_named_shops_separate(self):
+        from fastapi.testclient import TestClient
+        from app.main import app
+
+        client = TestClient(app)
+        self.addCleanup(client.close)
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, "w") as pack:
+            pack.writestr("logs/c_run_TEST@no-shop_0.log", b"project only\n")
+
+        def upload(**fields):
+            bid = (
+                client.post(
+                    "/api/batches",
+                    data={"project": self.project},
+                    files={"files": ("logs.zip", payload.getvalue())},
+                )
+                .raise_for_status()
+                .json()["id"]
+            )
+            path = "/api/batches/" + bid
+            (row,) = client.get(path).raise_for_status().json()["files"]
+            client.post(
+                path + "/confirm", json=[{"id": row["id"], **fields}]
+            ).raise_for_status()
+            self.assertTrue(ledger.work_one())
+            result = client.get(path).raise_for_status().json()
+            self.assertEqual(result["files"][0]["status"], "done")
+            return result
+
+        first = upload()
+        self.assertEqual(first["summary"], {"新增": 1})
+        self.assertEqual(first["files"][0]["shop"], "")
+        self.assertEqual(first["files"][0]["tags"], [])
+        repeat = upload(shop=None, tags=["回查"])
+        self.assertEqual(repeat["reused_archives"], 1)
+        self.assertEqual(repeat["summary"], {"重复": 1})
+        other = upload(shop=self.shop)
+        self.assertEqual(other["summary"], {"新增": 1})
+        self.assertEqual(index.search(filters={"project": self.project})["total"], 2)
+        self.assertEqual(index.search(filters={"shop": self.shop})["total"], 1)
+        self.assertEqual(
+            index.search(filters={"shop": self.shop, "tags": "回查"})["total"], 0
+        )
+        for b in (first, repeat):
+            (hit,) = index.search(filters={"batches": b["id"]})["hits"]
+            self.assertEqual(hit["shop"], "")
+            self.assertEqual(hit["version"], first["files"][0]["version"])
+            self.assertEqual(ledger.read_raw(hit["version"])["text"], "project only\n")
+        self.assertEqual(index.search(filters={"tags": "回查"})["total"], 1)
+
     def test_reused_pack_replays_publication_and_keeps_deliveries_separate(self):
         from app.main import batch
 
