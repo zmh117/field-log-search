@@ -239,6 +239,9 @@ export function BatchPage({ id, initial }: { id: string; initial: Fields }) {
               <CopyId value={batch.id} />
               {formatTime(batch.created)}
               <span>共 {files.length} 个文件</span>
+              {batch.reused_archives > 0 && (
+                <span>预览复用了 {batch.reused_archives} 个压缩包的清单</span>
+              )}
             </div>
           </div>
           {pending.length ? (

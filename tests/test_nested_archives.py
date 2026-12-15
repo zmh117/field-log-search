@@ -1,13 +1,18 @@
+import hashlib
 import io
+import json
+import sqlite3
 import tarfile
 import tempfile
 import unittest
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from app import archive, settings as s
+from app import archive, index, ledger, projects, settings as s
 
 
 def zip_bytes(files):
@@ -38,14 +43,120 @@ class NestedArchives(unittest.TestCase):
         s.setup()
         self.incoming = s.DATA / "incoming"
 
-    def preview(self, name, data):
+    def test_setup_preserves_existing_batch(self):
+        old = self.preview("old.log", b"original")["old.log"]
+        with s.database() as db:
+            db.execute("DROP TABLE archive_inputs")
+            db.execute("DROP TABLE archive_manifests")
+        s.setup()
+        s.setup()
+        with s.database() as db:
+            self.assertEqual(db.execute("SELECT * FROM files").fetchone(), old)
+            self.assertFalse(db.execute("SELECT * FROM archive_inputs").fetchall())
+            self.assertFalse(db.execute("SELECT * FROM archive_manifests").fetchall())
+        self.assertEqual((self.incoming / old["id"]).read_bytes(), b"original")
+
+    def preview(self, name, data, project=None):
         upload = SimpleNamespace(filename=name, file=io.BytesIO(data))
-        bid = archive.preview([upload], next(iter(s.projects())))
+        bid = archive.preview([upload], project or next(iter(s.projects())))
         with s.database() as db:
             return {
                 r["path"]: r
                 for r in db.execute("SELECT * FROM files WHERE batch=?", (bid,))
             }
+
+    def test_cache_key_integrity_and_expiry(self):
+        data = zip_bytes({"a.log": b"hello"})
+        project = next(iter(s.projects()))
+        self.preview("a.zip", data)
+        with s.database() as db:
+            projects.update(db, project, project, new_name="已改名")
+        with s.database() as db:
+            projects.create(db, "另一个项目")
+        with patch.object(archive, "members", wraps=archive.members) as calls:
+            self.preview("b.ZIP", data, "已改名")
+            calls.assert_not_called()
+            self.preview("a.zip", data, "另一个项目")
+            self.assertEqual(calls.call_count, 1)
+            with patch.object(archive, "RULES", 2):
+                self.preview("a.zip", data)
+            self.assertEqual(calls.call_count, 2)
+            self.assertEqual(self.preview("a.tar", data)["a.tar"]["status"], "rejected")
+            self.assertEqual(calls.call_count, 3)
+            with s.database() as db:
+                db.execute("UPDATE archive_manifests SET payload='{}'")
+            self.preview("a.zip", data)
+            self.preview("a.zip", data)
+            self.assertEqual(calls.call_count, 4)
+            later = s.now() + timedelta(days=s.KEEP + 1)
+            with patch.object(s, "now", return_value=later):
+                self.preview("a.zip", data)
+            self.assertEqual(calls.call_count, 5)
+            with patch.object(index, "request"):
+                ledger.cleanup(later)
+            with s.database() as db:
+                self.assertEqual(
+                    db.execute("SELECT count(*) FROM archive_manifests").fetchone()[0],
+                    1,
+                )
+
+    def test_concurrent_and_rolled_back_previews(self):
+        data = zip_bytes({"a.log": b"ok"})
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(lambda _: self.preview("a.zip", data), range(3)))
+        self.assertEqual(len({r["a.log"]["id"] for r in results}), 3)
+        before = set(self.incoming.iterdir())
+        with s.database() as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM archive_manifests").fetchone()[0], 1
+            )
+            db.execute("""CREATE TRIGGER fail_preview BEFORE INSERT ON archive_inputs
+                          BEGIN SELECT RAISE(ABORT, 'rollback'); END""")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "rollback"):
+            self.preview("batch.zip", zip_bytes({"a.zip": data, "new.log": b"new"}))
+        self.assertEqual(set(self.incoming.iterdir()), before)
+        with s.database() as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM archive_manifests").fetchone()[0], 1
+            )
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM batches").fetchone()[0], 3
+            )
+
+    def test_manifest_counts_and_repeated_names(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("甲/a.log", b"a")
+            with self.assertWarns(UserWarning):
+                z.writestr("甲/a.log", b"bb")
+            z.writestr("readme", b"abc")
+        inner = buf.getvalue()
+        outer = tar_bytes({"d/in.zip": inner, "b.log": b"cccc"})
+        self.preview("all.tgz", outer)
+        with s.database() as db:
+            saved = {
+                k: json.loads(v)
+                for k, v in db.execute("SELECT digest,payload FROM archive_manifests")
+            }
+
+        def sha(data):
+            return hashlib.sha256(data).hexdigest()
+
+        a = saved[sha(inner)]
+        self.assertEqual(
+            a["logs"], [["甲/a.log", 1, sha(b"a")], ["甲/a.log", 2, sha(b"bb")]]
+        )
+        self.assertEqual(
+            (a["levels"], a["entries"], a["declared"], a["expanded"]), (1, 3, 6, 3)
+        )
+        b = saved[sha(outer)]
+        self.assertEqual(
+            [r[0] for r in b["logs"]], ["d/in.zip/甲/a.log"] * 2 + ["b.log"]
+        )
+        self.assertEqual(
+            (b["levels"], b["entries"], b["declared"], b["expanded"], b["largest"]),
+            (2, 5, len(inner) + 10, len(inner) + 7, len(inner)),
+        )
 
     def test_mixed_formats_and_distinct_paths(self):
         raw = "现场日志\r\n".encode("gbk")
@@ -71,6 +182,102 @@ class NestedArchives(unittest.TestCase):
             self.assertEqual(row["status"], "preview")
             self.assertEqual((self.incoming / row["id"]).read_bytes(), body)
         self.assertEqual(len(list(self.incoming.iterdir())), 3)
+
+    def test_skip_only_matching_archives_and_reuse_composed_parent(self):
+        same = tar_bytes({"same.log": b"unchanged"})
+        self.preview("old.tar.gz", same)
+        outer = zip_bytes(
+            {
+                "甲/p.tgz": same,
+                "乙/p.tgz": same,
+                "丙/p.tgz": tar_bytes({"same.log": b"new"}),
+                "direct.log": b"d",
+            }
+        )
+        with patch.object(archive, "members", wraps=archive.members) as calls:
+            first = self.preview("day1.zip", outer)
+            self.assertEqual(
+                [c.args[0] for c in calls.call_args_list], ["day1.zip", "丙/p.tgz"]
+            )
+            self.assertEqual(
+                list(first), [f"{d}/p.tgz/same.log" for d in "甲乙丙"] + ["direct.log"]
+            )
+            self.assertEqual(len(list(self.incoming.glob("*.pack"))), 2)
+            for d in "甲乙":
+                self.assertFalse(
+                    (self.incoming / first[f"{d}/p.tgz/same.log"]["id"]).exists()
+                )
+            self.assertEqual(
+                (self.incoming / first["丙/p.tgz/same.log"]["id"]).read_bytes(), b"new"
+            )
+            calls.reset_mock()
+            before = set(self.incoming.iterdir())
+            second = self.preview("day2.zip", outer)
+            self.assertEqual(list(second), list(first))
+            self.assertTrue(all(first[k]["id"] != second[k]["id"] for k in first))
+            (pack,) = set(self.incoming.iterdir()) - before
+            self.assertEqual(pack.read_bytes(), outer)
+            self.preview("direct.log", b"d")
+            calls.assert_not_called()
+
+    def test_hit_rolls_back_with_unsafe_parent(self):
+        inner = zip_bytes({"ignored": b"123", "run.log": b"ok"})
+        self.preview("before.zip", inner)
+        before = set(self.incoming.iterdir())
+        unsafe = tar_bytes({"cached.zip": inner, "../bad.log": b"no"})
+        for _ in range(2):
+            rows = self.preview("unsafe.tar", unsafe)
+            self.assertIn("越界", rows["unsafe.tar"]["error"])
+            self.assertEqual(set(self.incoming.iterdir()), before)
+        with s.database() as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM archive_manifests").fetchone()[0], 1
+            )
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM archive_inputs").fetchone()[0], 0
+            )
+
+    def test_replay_inner_at_new_depth_preserves_both_same_named_logs(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("run.log", b"first\n")
+            with self.assertWarns(UserWarning):
+                z.writestr("run.log", b"next\n")
+        inner = tar_bytes({"logs.zip": buf.getvalue()})
+        self.preview("old.tgz", inner)
+        outer = zip_bytes({"new/run.tar.gz": inner})
+        bid = self.preview("today.zip", outer)["new/run.tar.gz/logs.zip/run.log"][
+            "batch"
+        ]
+        with s.database() as db:
+            db.execute(
+                "UPDATE files SET shop='甲',status='queued' WHERE batch=?", (bid,)
+            )
+            ids = db.execute(
+                """SELECT f.id,a.depth FROM files f JOIN archive_inputs a ON f.id=a.file_id
+                   WHERE f.batch=? ORDER BY a.position""",
+                (bid,),
+            ).fetchall()
+        self.assertEqual([depth for _, depth in ids], [2, 2])
+        self.assertNotEqual(ids[0][0], ids[1][0])
+        with (
+            patch.object(index, "request"),
+            patch.object(index, "bulk", side_effect=list),
+            patch.object(archive, "members", wraps=archive.members) as calls,
+        ):
+            self.assertTrue(ledger.work_one())
+            self.assertTrue(ledger.work_one())
+        self.assertEqual(
+            [c.args[0] for c in calls.call_args_list],
+            ["new/run.tar.gz", "new/run.tar.gz/logs.zip"],
+        )
+        with s.database() as db:
+            versions = db.execute(
+                "SELECT version FROM files WHERE batch=? ORDER BY rowid", (bid,)
+            )
+            self.assertEqual(
+                [ledger.read_raw(v)["text"] for (v,) in versions], ["first\n", "next\n"]
+            )
 
     def test_bad_inner_rolls_back_only_its_own_files(self):
         rows = self.preview(
@@ -115,3 +322,41 @@ class NestedArchives(unittest.TestCase):
                 self.assertEqual(rows["总包.zip"]["status"], "rejected")
                 self.assertIn("批次", rows["总包.zip"]["error"])
                 self.assertEqual(list(self.incoming.iterdir()), [])
+
+    def test_cold_and_warm_limits_match(self):
+        inner = zip_bytes({"dir/": b"", "help.txt": b"abc", "logs/x.log": b"x" * 1500})
+        outer = zip_bytes({"a.zip": inner, "b.zip": inner, "ok.log": b"ok"})
+        total = 2 * (len(inner) + 1503) + 2
+
+        def summary():
+            rows = self.preview("batch.zip", outer)
+            return [(p, r["status"], r["error"]) for p, r in rows.items()]
+
+        for limits in (
+            dict(MAX_FILES=8),
+            dict(MAX_BATCH=total - 1),
+            dict(MAX_FILE=1499),
+            dict(MAX_ARCHIVE_DEPTH=1),
+        ):
+            with self.subTest(**limits):
+                with s.database() as db:
+                    db.execute("DELETE FROM archive_manifests")
+                with patch.multiple(s, **limits):
+                    cold = summary()
+                self.assertTrue(any(state == "rejected" for _, state, _ in cold))
+                summary()
+                with patch.multiple(s, **limits):
+                    self.assertEqual(summary(), cold)
+        with (
+            patch.multiple(
+                s, MAX_BATCH=total, MAX_FILES=9, MAX_ARCHIVE_DEPTH=2, MAX_FILE=1500
+            ),
+            patch.object(archive, "members", wraps=archive.members) as calls,
+        ):
+            self.assertTrue(all(state == "preview" for _, state, _ in summary()))
+            calls.assert_not_called()
+            rows = self.preview(
+                "new.zip", zip_bytes({"sub.zip": outer, "ok.log": b"ok"})
+            )
+            self.assertIn("超过 2 层", rows["sub.zip/a.zip"]["error"])
+            self.assertEqual(rows["sub.zip/ok.log"]["status"], "preview")

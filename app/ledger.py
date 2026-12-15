@@ -7,7 +7,7 @@ from bisect import bisect_left, bisect_right
 from itertools import groupby
 from pathlib import Path
 
-from . import index, mes, projects
+from . import archive, index, mes, projects
 from . import settings as s
 
 HEAD = re.compile(
@@ -363,10 +363,38 @@ def synchronize():
             db.execute("UPDATE publication SET published=committed")
 
 
+def archive_version(db, row):
+    origin, _, _ = source_fields(row)
+    return db.execute(
+        "SELECT id FROM versions WHERE origin=? AND digest=? AND size=?",
+        (origin, row["log_digest"], row["size"]),
+    ).fetchone()
+
+
+def prepare_archive(db, row, path):
+    if path.is_file() and path.stat().st_size == row["size"]:
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() == row["log_digest"]:
+                return
+    rows = db.execute(
+        """SELECT f.*,b.project,a.* FROM archive_inputs a JOIN files f ON a.file_id=f.id
+           JOIN batches b ON b.id=f.batch WHERE pack_id=? ORDER BY position""",
+        (row["pack_id"],),
+    ).fetchall()
+    wanted = {
+        item["position"]
+        for item in rows
+        if item["status"] in ("queued", "failed") and not archive_version(db, item)
+    }
+    archive.materialize(rows, wanted)
+
+
 def work_one():
     synchronize()
     with s.database() as db:
-        row = db.execute("""SELECT f.*,b.project FROM files f JOIN batches b ON b.id=f.batch
+        row = db.execute("""SELECT f.*,b.project,a.pack_id,a.log_digest
+                          FROM files f JOIN batches b ON b.id=f.batch
+                          LEFT JOIN archive_inputs a ON a.file_id=f.id
                           WHERE status='queued' ORDER BY f.rowid LIMIT 1""").fetchone()
         if not row:
             return False
@@ -376,7 +404,13 @@ def work_one():
     try:
         with s.database() as db:
             at = s.now()
-            vid, kind, note = ingest(db, row, path, at, seq)
+            version = archive_version(db, row) if row["pack_id"] else None
+            if version:
+                vid, kind, note = version["id"], "重复", ""
+            else:
+                if row["pack_id"]:
+                    prepare_archive(db, row, path)
+                vid, kind, note = ingest(db, row, path, at, seq)
             if s.deadline(at) != s.deadline(s.now()):
                 # Recompute retention for the actual day of successful commit.
                 raise InterruptedError("跨日导入重新计算到期时间")
@@ -396,6 +430,9 @@ def work_one():
         return True
     synchronize()
     path.unlink(missing_ok=True)
+    if row["pack_id"]:
+        with s.database() as db:
+            archive.release_pack(db, row["pack_id"])
     return True
 
 
@@ -496,12 +533,12 @@ def cleanup(at=None):
             ).fetchone():
                 path.unlink(missing_ok=True)
         cutoff = stamp - s.KEEP * 86400
+        db.execute("DELETE FROM archive_manifests WHERE created<?", (cutoff,))
         db.execute(
             "UPDATE files SET status='rejected',error='暂存文件已过期，请重新上传' WHERE created<? AND status IN ('preview','failed')",
             (cutoff,),
         )
-        for f in db.execute("SELECT id FROM files WHERE status IN ('done','rejected')"):
-            (s.DATA / "incoming" / f[0]).unlink(missing_ok=True)
+    archive.cleanup_inputs()
     index.request(
         "POST",
         "/" + index.INDEX + "/_delete_by_query?conflicts=proceed&refresh=true",

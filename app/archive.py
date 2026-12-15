@@ -1,11 +1,18 @@
+import hashlib
+import json
+import re
+import shutil
 import stat
 import tarfile
 import tempfile
 import zipfile
 import zlib
 from contextlib import nullcontext
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import PurePosixPath
+
+from pydantic import BaseModel, NonNegativeInt, PositiveInt
 
 from . import projects, settings as s
 
@@ -50,117 +57,344 @@ def members(name, stream):
                 yield safe_name(item.name), item.size, opener
 
 
-def preview(files, project):
-    with s.database() as db:
-        project = projects.resolve(db, project, active=True)
-    batch = s.uid()
-    received = declared = entries = expanded = 0
-    rows = []
-    created = s.now().timestamp()
-    incoming = s.DATA / "incoming"
+# Bump when the reader's interpretation or path/type checks change.
+RULES = 1
+ARCHIVE_ERRORS = (
+    ValueError,
+    OSError,
+    EOFError,
+    zipfile.BadZipFile,
+    tarfile.TarError,
+    zlib.error,
+    RuntimeError,
+)
 
-    def reserve(size):
-        nonlocal entries, declared
-        entries += 1
-        declared += size
-        if entries > s.MAX_FILES:
+
+@dataclass
+class Entry:
+    path: str
+    size: int = 0
+    digest: str = ""
+    error: str = ""
+    id: str = field(default_factory=s.uid)
+
+
+class Manifest(BaseModel):
+    # Relative to this archive. Repeated names are distinct positions.
+    logs: list[tuple[str, NonNegativeInt, str]]
+    entries: PositiveInt
+    declared: NonNegativeInt
+    expanded: NonNegativeInt
+    largest: NonNegativeInt
+    levels: PositiveInt
+
+
+def checksum(key, payload):
+    return hashlib.sha256((json.dumps(key) + payload).encode()).hexdigest()
+
+
+def load_manifest(db, key):
+    row = db.execute(
+        """SELECT payload,checksum FROM archive_manifests
+           WHERE project=? AND format=? AND size=? AND digest=? AND rules=? AND created>=?""",
+        (*key, s.now().timestamp() - s.KEEP * 86400),
+    ).fetchone()
+    if not row:
+        return None
+    payload, expected = row
+    if not isinstance(payload, str) or checksum(key, payload) != expected:
+        return None
+    try:
+        m = Manifest.model_validate_json(payload, strict=True)
+        if not m.logs or len(m.logs) > m.entries or m.expanded > m.declared:
+            return None
+        if sum(length for _, length, _ in m.logs) > m.expanded:
+            return None
+        for path, length, sha in m.logs:
+            if (
+                safe_name(path) != path
+                or not path.lower().endswith(".log")
+                or length > m.largest
+                or not re.fullmatch("[0-9a-f]{64}", sha)
+            ):
+                return None
+        return m
+    except ValueError:
+        return None
+
+
+def store_manifests(db, candidates, created):
+    db.executemany(
+        """INSERT OR REPLACE INTO archive_manifests
+           (project,format,size,digest,rules,payload,checksum,created)
+           VALUES(?,?,?,?,?,?,?,?)""",
+        (
+            (*key, payload, checksum(key, payload), created)
+            for key, payload in candidates
+        ),
+    )
+
+
+class Scan:
+    """A shared budget and rollback boundary for one batch of uploads."""
+
+    def __init__(self, db, project, *, wanted=None):
+        self.db = db
+        self.project = project
+        self.incoming = s.DATA / "incoming"
+        self.entries = self.declared = self.expanded = 0
+        self.rows = []
+        self.staged = []
+        self.candidates = []
+        self.inputs = []
+        # During import, replay the pack without caching. Only stage missing inputs.
+        self.wanted = wanted
+
+    def reserve(self, size):
+        self.entries += 1
+        self.declared += size
+        if self.entries > s.MAX_FILES:
             raise BatchLimit("批次包含过多条目")
-        if declared > s.MAX_BATCH:
+        if self.declared > s.MAX_BATCH:
             raise BatchLimit("归档累计展开大小超过批次限制")
         if size < 0 or size > s.MAX_FILE:
             raise ValueError("归档内文件大小超过限制")
 
-    def copy(source, target):
-        nonlocal expanded
+    def copy(self, source, target, expected):
+        h = hashlib.sha256()
         size = 0
         while block := source.read(262144):
             size += len(block)
-            expanded += len(block)
-            if expanded > s.MAX_BATCH:
+            self.expanded += len(block)
+            if self.expanded > s.MAX_BATCH:
                 raise BatchLimit("归档累计展开大小超过批次限制")
             if size > s.MAX_FILE:
                 raise ValueError("文件展开大小超过限制")
-            target.write(block)
-        return size
+            h.update(block)
+            if target is not None:
+                target.write(block)
+        if size != expected:
+            raise ValueError("归档成员长度与声明不一致")
+        return h.hexdigest()
 
-    def stage(name, stream):
-        fid = s.uid()
-        path = incoming / fid
-        try:
-            with path.open("xb") as out:
-                size = copy(stream, out)
-        except BaseException:
+    def output(self, name):
+        path = self.incoming / name
+        stream = path.open("xb")
+        self.staged.append(path)
+        return stream
+
+    def discard(self, rows=0, staged=0, candidates=0, inputs=0):
+        for path in self.staged[staged:]:
             path.unlink(missing_ok=True)
-            raise
-        rows.append((fid, batch, name, "preview", "", size, created))
+        del self.staged[staged:]
+        del self.rows[rows:]
+        del self.candidates[candidates:]
+        del self.inputs[inputs:]
 
-    def discard(start):
-        for row in rows[start:]:
-            (incoming / row[0]).unlink(missing_ok=True)
-        del rows[start:]
+    def reuse(self, name, stream, depth, prefix, key):
+        m = load_manifest(self.db, key)
+        # If any limit could be crossed, replay the usual per-member checks
+        # without charging anything yet. This preserves local rejection scope.
+        if (
+            not m
+            or depth + m.levels - 1 > s.MAX_ARCHIVE_DEPTH
+            or m.largest > s.MAX_FILE
+            or self.entries + m.entries > s.MAX_FILES
+            or self.declared + m.declared > s.MAX_BATCH
+            or self.expanded + m.expanded > s.MAX_BATCH
+        ):
+            return None
+        pack_id = s.uid()
+        with self.output(pack_id + ".pack") as out:
+            shutil.copyfileobj(stream, out, 262144)
+        self.entries += m.entries
+        self.declared += m.declared
+        self.expanded += m.expanded
+        for pos, (local, length, sha) in enumerate(m.logs):
+            row = Entry(prefix + local, length, sha)
+            self.rows.append(row)
+            self.inputs.append((row.id, pack_id, name, depth, key[3], pos, sha))
+        return m
 
-    def unpack(name, stream, depth):
+    def unpack(self, name, stream, depth, size, digest):
         prefix = "" if depth == 1 else name + "/"
-        for local, size, opener in members(name, stream):
-            reserve(size)
+        fmt = "zip" if name.lower().endswith(".zip") else "tar"
+        key = (self.project, fmt, size, digest, RULES)
+        if self.wanted is None:
+            cached = self.reuse(name, stream, depth, prefix, key)
+            if cached:
+                return cached
+        start = len(self.rows)
+        entries, declared, expanded = self.entries, self.declared, self.expanded
+        largest, levels = 0, 1
+        for local, length, opener in members(name, stream):
+            self.reserve(length)
+            largest = max(largest, length)
             if opener and local.lower().endswith((".log", *ARCHIVES)):
-                collect(prefix + local, opener, depth + 1, size)
+                child = self.collect(prefix + local, opener, depth + 1, length)
+                if child:
+                    largest = max(largest, child.largest)
+                    levels = max(levels, 1 + child.levels)
 
-    def collect(name, opener, depth, size):
-        before = len(rows)
+        rows = self.rows[start:]
+        if not rows:
+            raise ValueError("文件内没有 .log")
+        if self.wanted is not None or any(r.error for r in rows):
+            return None
+        manifest = Manifest(
+            logs=[(r.path[len(prefix) :], r.size, r.digest) for r in rows],
+            entries=self.entries - entries,
+            declared=self.declared - declared,
+            expanded=self.expanded - expanded,
+            largest=largest,
+            levels=levels,
+        )
+        self.candidates.append((key, manifest.model_dump_json()))
+        return manifest
+
+    def collect(self, name, opener, depth, size):
+        checkpoint = (
+            len(self.rows),
+            len(self.staged),
+            len(self.candidates),
+            len(self.inputs),
+        )
         try:
             with opener() as stream:
                 if name.lower().endswith(".log"):
                     if depth == 1:
-                        reserve(size)
-                    stage(name, stream)
-                elif not name.lower().endswith(ARCHIVES):
+                        self.reserve(size)
+                    row = Entry(name, size)
+                    save = self.wanted is None or len(self.rows) in self.wanted
+                    with self.output(row.id) if save else nullcontext() as out:
+                        row.digest = self.copy(stream, out, size)
+                    self.rows.append(row)
+                    return None
+                if not name.lower().endswith(ARCHIVES):
                     raise ValueError("支持 .log、.zip、.tar、.tar.gz、.tgz")
-                elif depth > s.MAX_ARCHIVE_DEPTH:
+                if depth > s.MAX_ARCHIVE_DEPTH:
                     raise ValueError(f"压缩包嵌套超过 {s.MAX_ARCHIVE_DEPTH} 层")
-                elif depth == 1:
-                    unpack(name, stream, depth)
-                else:
-                    # A member of a streaming TAR cannot seek. Nested ZIPs need random access.
-                    with tempfile.TemporaryFile(dir=incoming) as inner:
-                        copy(stream, inner)
-                        inner.seek(0)
-                        unpack(name, inner, depth)
-            if len(rows) == before:
-                raise ValueError("文件内没有 .log")
-        except (
-            ValueError,
-            OSError,
-            EOFError,
-            zipfile.BadZipFile,
-            tarfile.TarError,
-            zlib.error,
-            RuntimeError,
-        ) as exc:
-            if isinstance(exc, BatchLimit) and depth > 1:
+                if depth == 1:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    stream.seek(0)
+                    return self.unpack(name, stream, depth, size, digest)
+                # TAR members cannot seek. Nested ZIPs need random access.
+                with tempfile.TemporaryFile(dir=self.incoming) as inner:
+                    digest = self.copy(stream, inner, size)
+                    inner.seek(0)
+                    return self.unpack(name, inner, depth, size, digest)
+        except ARCHIVE_ERRORS as exc:
+            if self.wanted is not None or (isinstance(exc, BatchLimit) and depth > 1):
                 raise
-            discard(before)
-            rows.append((s.uid(), batch, name, "rejected", str(exc), 0, created))
+            self.discard(*checkpoint)
+            self.rows.append(Entry(name, error=str(exc) or "归档无法读取"))
 
-    try:
-        for upload in files:
-            name = safe_name(upload.filename or "")
-            stream = upload.file
-            upload_size = stream.seek(0, 2)
-            received += upload_size
-            stream.seek(0)
-            if received > s.MAX_BATCH:
-                raise ValueError("上传大小超过限制")
-            collect(name, partial(nullcontext, stream), 1, upload_size)
-        with s.database() as db:
+
+def preview(files, project):
+    batch = s.uid()
+    created = s.now().timestamp()
+    received = 0
+    with s.database() as db:
+        project = projects.resolve(db, project, active=True)
+        scan = Scan(db, project)
+        try:
+            for upload in files:
+                name = safe_name(upload.filename or "")
+                stream = upload.file
+                upload_size = stream.seek(0, 2)
+                received += upload_size
+                stream.seek(0)
+                if received > s.MAX_BATCH:
+                    raise ValueError("上传大小超过限制")
+                scan.collect(name, partial(nullcontext, stream), 1, upload_size)
             db.execute("BEGIN IMMEDIATE")
             projects.resolve(db, project, active=True)
             db.execute("INSERT INTO batches VALUES(?,?,?)", (batch, project, created))
             db.executemany(
                 "INSERT INTO files(id,batch,path,status,error,size,created) VALUES(?,?,?,?,?,?,?)",
-                rows,
+                (
+                    (
+                        r.id,
+                        batch,
+                        r.path,
+                        "rejected" if r.error else "preview",
+                        r.error,
+                        r.size,
+                        created,
+                    )
+                    for r in scan.rows
+                ),
             )
-    except BaseException:
-        discard(0)
-        raise
+            store_manifests(db, scan.candidates, created)
+            db.executemany(
+                """INSERT INTO archive_inputs
+                   (file_id,pack_id,name,depth,pack_digest,position,log_digest)
+                   VALUES(?,?,?,?,?,?,?)""",
+                scan.inputs,
+            )
+            db.commit()
+        except BaseException:
+            scan.discard()
+            raise
     return batch
+
+
+def materialize(rows, wanted):
+    """Replay one hit from this delivery. Verify the entire ordered list before publishing files."""
+    pack = rows[0]
+    scan = Scan(None, pack["project"], wanted=wanted)
+    source = scan.incoming / (pack["pack_id"] + ".pack")
+    try:
+        with source.open("rb") as stream:
+            size = stream.seek(0, 2)
+            if size > s.MAX_BATCH or (pack["depth"] > 1 and size > s.MAX_FILE):
+                raise ValueError("暂存包超过当前大小限制")
+            if pack["depth"] > s.MAX_ARCHIVE_DEPTH:
+                raise ValueError("暂存包超过当前嵌套深度")
+            stream.seek(0)
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if digest != pack["pack_digest"]:
+                raise ValueError("暂存包校验失败")
+            stream.seek(0)
+            scan.unpack(pack["name"], stream, pack["depth"], size, digest)
+        if len(scan.rows) != len(rows) or any(
+            (i, r.path, r.size, r.digest)
+            != (item["position"], item["path"], item["size"], item["log_digest"])
+            for i, (r, item) in enumerate(zip(scan.rows, rows))
+        ):
+            raise ValueError("暂存包内容与预览不一致")
+        for i in wanted:
+            (scan.incoming / scan.rows[i].id).replace(scan.incoming / rows[i]["id"])
+    except FileNotFoundError as exc:
+        raise ValueError("暂存包缺失，请重新上传") from exc
+    except ARCHIVE_ERRORS as exc:
+        raise ValueError(f"无法提取暂存包，请重试或重新上传。{exc}") from exc
+    finally:
+        scan.discard()
+
+
+def release_pack(db, pack_id, *, startup=False):
+    # NULL means that the upload may not yet have committed its preview.
+    pending = db.execute(
+        """SELECT max(f.status NOT IN ('done','rejected'))
+           FROM archive_inputs a JOIN files f ON a.file_id=f.id WHERE a.pack_id=?""",
+        (pack_id,),
+    ).fetchone()[0]
+    if pending == 0 or (startup and pending is None):
+        (s.DATA / "incoming" / (pack_id + ".pack")).unlink(missing_ok=True)
+
+
+def cleanup_inputs(*, startup=False):
+    """Only the startup pass, before accepting uploads, can remove orphan inputs."""
+    with s.database() as db:
+        for path in (s.DATA / "incoming").iterdir():
+            if re.fullmatch(r"[0-9a-f]{32}\.pack", path.name):
+                release_pack(db, path.stem, startup=startup)
+                continue
+            row = db.execute(
+                "SELECT status FROM files WHERE id=?", (path.name,)
+            ).fetchone()
+            if row and row["status"] in ("done", "rejected"):
+                path.unlink(missing_ok=True)
+            elif startup and not row and re.fullmatch("[0-9a-f]{32}", path.name):
+                path.unlink(missing_ok=True)

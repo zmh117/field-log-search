@@ -277,6 +277,7 @@ async def lifespan(app):
     # Do not serve partial tag counts or advertise readiness during index recovery.
     await asyncio.to_thread(index.initialize)
     await asyncio.to_thread(ledger.synchronize)
+    await asyncio.to_thread(archive.cleanup_inputs, startup=True)
     await asyncio.to_thread(ledger.restore_deliveries)
     await asyncio.to_thread(index.restore_analysis)
     stop = threading.Event()
@@ -440,6 +441,11 @@ def batch(bid: str):
         ).fetchone()
         if not row:
             raise HTTPException(404, "批次不存在")
+        reused = db.execute(
+            """SELECT count(DISTINCT a.pack_id) FROM files f
+               JOIN archive_inputs a ON a.file_id=f.id WHERE f.batch=?""",
+            (bid,),
+        ).fetchone()[0]
         files = [
             dict(f)
             for f in db.execute(
@@ -450,6 +456,7 @@ def batch(bid: str):
         f["tags"] = json.loads(f["tags"])
     return {
         **dict(row),
+        "reused_archives": reused,
         "files": files,
         "summary": dict(Counter(f["kind"] or f["status"] for f in files)),
     }

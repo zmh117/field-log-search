@@ -68,6 +68,156 @@ class EvidenceTests(unittest.TestCase):
             if d["retired"] == index.FOREVER and d["valid_from"] <= ms < d["expires"]
         ]
 
+    def package(self, entries, *, shop="甲", hint="", name="batch.zip"):
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as pack:
+            for path, body in entries:
+                pack.writestr(
+                    zipfile.ZipInfo(path), body, compress_type=zipfile.ZIP_DEFLATED
+                )
+        bid = archive.preview(
+            [SimpleNamespace(filename=name, file=stream)], next(iter(s.projects()))
+        )
+        with s.database() as db:
+            if shop:
+                db.execute(
+                    "UPDATE files SET status='queued',shop=?,source_hint=? WHERE batch=?",
+                    (shop, hint, bid),
+                )
+        return bid
+
+    def imported(self, batch):
+        while ledger.work_one():
+            pass
+        with s.database() as db:
+            rows = db.execute(
+                "SELECT * FROM files WHERE batch=? ORDER BY rowid", (batch,)
+            ).fetchall()
+        for row in rows:
+            self.assertEqual(row["status"], "done", row["error"])
+        return rows
+
+    def test_archive_duplicate_uses_version_without_extracting_logs(self):
+        entries = [(self.row["path"], b"old data\n")]
+        (first,) = self.imported(self.package(entries))
+        pieces = list((s.DATA / "pieces").iterdir())
+        with (
+            patch.object(archive, "members", side_effect=AssertionError("意外解压")),
+            patch.object(ledger, "ingest", side_effect=AssertionError("意外重建")),
+        ):
+            batch = self.package(entries, name="other.zip")
+            self.assertEqual(
+                [p.suffix for p in (s.DATA / "incoming").iterdir()], [".pack"]
+            )
+            (second,) = self.imported(batch)
+        self.assertEqual(
+            (second["kind"], second["version"]), ("重复", first["version"])
+        )
+        self.assertEqual(list((s.DATA / "pieces").iterdir()), pieces)
+        self.assertEqual(ledger.add_membership.call_args.args[2]["batch"], batch)
+
+    def test_fallback_once_for_partial_reassignment(self):
+        entries = [(f"c_run_X@node_{n}.log", f"body {n}\n".encode()) for n in range(3)]
+        old = self.imported(self.package(entries))
+        bid = self.package(entries, shop="乙")
+        with s.database() as db:
+            db.execute(
+                "UPDATE files SET shop='甲' WHERE batch=? AND path=?",
+                (bid, entries[1][0]),
+            )
+            db.execute("DELETE FROM archive_manifests")
+        s.setup()
+        with patch.object(archive, "members", wraps=archive.members) as calls:
+            current = self.imported(bid)
+        self.assertEqual(calls.call_count, 1)
+        self.assertEqual([r["kind"] for r in current], ["新增", "重复", "新增"])
+        self.assertEqual(current[1]["version"], old[1]["version"])
+        for i in [0, 2]:
+            self.assertNotEqual(current[i]["version"], old[i]["version"])
+            self.assertEqual(
+                ledger.read_raw(current[i]["version"])["text"], f"body {i}\n"
+            )
+
+    def test_unconfirmed_preview_and_ordinary_names(self):
+        entries = [("app.log", b"plain\n")]
+        self.package(entries, shop=None)
+        for hint, kind in [
+            ("", "新增"),
+            ("", "新增"),
+            ("A", "新增"),
+            ("A", "重复"),
+            ("B", "新增"),
+        ]:
+            (row,) = self.imported(self.package(entries, hint=hint))
+            self.assertEqual(row["kind"], kind)
+            self.assertEqual(ledger.read_raw(row["version"])["text"], "plain\n")
+
+    def test_replay_never_accepts_missing_corrupt_or_mismatched_input(self):
+        entries = [("app.log", b"plain\n")]
+        self.package(entries, shop=None)
+        for issue in ["缺失", "校验失败", "与预览不一致"]:
+            batch = self.package(entries)
+            with s.database() as db:
+                (pid,) = db.execute(
+                    "SELECT pack_id FROM archive_inputs JOIN files ON id=file_id WHERE batch=?",
+                    (batch,),
+                ).fetchone()
+                path = s.DATA / "incoming" / (pid + ".pack")
+                if issue == "缺失":
+                    path.unlink()
+                elif issue == "校验失败":
+                    path.write_bytes(b"damaged")
+                else:
+                    db.execute(
+                        "UPDATE files SET path='unexpected.log' WHERE batch=?", (batch,)
+                    )
+            self.assertTrue(ledger.work_one())
+            with s.database() as db:
+                status, error = db.execute(
+                    "SELECT status,error FROM files WHERE batch=?", (batch,)
+                ).fetchone()
+                self.assertEqual(status, "failed")
+                self.assertIn(issue, error)
+                self.assertFalse(db.execute("SELECT * FROM versions").fetchall())
+
+    @patch.object(s, "KEEP", 2)
+    def test_archive_growth_rotation_and_expired_replay(self):
+        mb = 1024**2
+        old = (b"!" * 4095 + b"\n") * 256
+        larger = old + (b"?" * 4095 + b"\n") * 1024
+
+        def upload(day, body, expected, added):
+            def size():
+                return sum(p.stat().st_size for p in (s.DATA / "pieces").iterdir())
+
+            before = size()
+            with patch.object(s, "now", return_value=self.day + timedelta(days=day)):
+                (row,) = self.imported(self.package([(self.row["path"], body)]))
+            self.assertEqual((row["kind"], size() - before), (expected, added))
+            return row["version"]
+
+        first = upload(0, old, "新增", mb)
+        second = upload(1, larger, "追加", 4 * mb)
+        third = upload(1, b"X" + larger[1:], "新分卷", 5 * mb)
+        self.assertNotEqual(second, third)
+        self.assertEqual(upload(1, old, "重复", 0), first)
+        self.assertEqual(
+            ledger.read_raw(first, 256, 1, at=self.day)["text"], old[-4096:].decode()
+        )
+        day2 = self.day + timedelta(days=2)
+        ledger.cleanup(day2)
+        self.assertEqual(upload(2, larger, "重复", 0), second)
+        with self.assertRaises(LookupError):
+            ledger.read_raw(first, at=day2)
+        self.assertTrue(
+            ledger.read_raw(second, 257, 1, at=day2)["text"].startswith("?")
+        )
+        day3 = self.day + timedelta(days=3)
+        ledger.cleanup(day3)
+        self.assertEqual(upload(3, larger, "重复", 0), second)
+        with self.assertRaises(LookupError):
+            ledger.read_raw(second, at=day3)
+
     def test_retention_setting_default_override_and_validation(self):
         env = s.DATA / ".env"
         with patch.dict(os.environ, {}, clear=True):
@@ -135,6 +285,49 @@ class EvidenceTests(unittest.TestCase):
         with patch.object(s, "KEEP", 3):
             ledger.cleanup(self.day)
         self.assertEqual([p.name for p in (s.DATA / "incoming").iterdir()], ["recent"])
+
+    def test_recovery_keeps_inputs_until_last_retry(self):
+        incoming = s.DATA / "incoming"
+        entries = [("a.log", b"first"), ("b.log", b"second")]
+        self.package(entries, shop=None)
+        batch = self.package(entries, shop=None)
+        (pack,) = incoming.glob("*.pack")
+        orphan = incoming / (s.uid() + ".pack")
+        orphan.write_bytes(b"uncommitted")
+        partial = incoming / s.uid()
+        partial.write_bytes(b"interrupted")
+        ledger.cleanup()
+        self.assertTrue(orphan.exists() and partial.exists())
+        s.setup()
+        archive.cleanup_inputs(startup=True)
+        self.assertFalse(orphan.exists() or partial.exists())
+        self.assertTrue(pack.is_file())
+        with s.database() as db:
+            db.execute(
+                "UPDATE files SET shop='甲',status='queued' WHERE batch=?", (batch,)
+            )
+        with patch.object(index, "bulk", side_effect=RuntimeError("temporary")):
+            self.assertTrue(ledger.work_one())
+        self.assertTrue(ledger.work_one())
+        ledger.cleanup()
+        self.assertTrue(pack.exists())
+        with s.database() as db:
+            self.assertEqual(
+                db.execute(
+                    "UPDATE files SET status='queued' WHERE batch=? AND status='failed'",
+                    (batch,),
+                ).rowcount,
+                1,
+            )
+        with patch.object(
+            archive, "members", side_effect=AssertionError("重试重复解压")
+        ):
+            self.imported(batch)
+        self.assertFalse(pack.exists())
+        self.package(entries, shop=None)
+        self.assertEqual(len(list(incoming.glob("*.pack"))), 1)
+        ledger.cleanup(s.now() + timedelta(days=s.KEEP + 1))
+        self.assertEqual(list(incoming.iterdir()), [])
 
     @patch.object(s, "KEEP", 90)
     def test_append_across_midnight_then_rotate(self):

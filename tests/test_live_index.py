@@ -265,6 +265,62 @@ class IndexIntegration(unittest.TestCase):
             self.assertEqual(raw["text"], body.decode())
         self.assertEqual(versions[0], versions[1])
 
+    def test_reused_pack_replays_publication_and_keeps_deliveries_separate(self):
+        from app.main import batch
+
+        def pack(path, data):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as z:
+                z.writestr(path, data)
+            return buf.getvalue()
+
+        body = b"reuse evidence\n"
+        inner = pack("c_run_TEST@archive_0.log", body)
+        outer = pack("shop/inner.zip", inner)
+        first = self.stage(outer, name="old.zip", tags=["生产", "甲"])
+        self.assertEqual(batch(first)["reused_archives"], 0)
+        self.assertTrue(ledger.work_one())
+        original = self.status(first)["version"]
+
+        def repeat(tag):
+            return self.stage(outer, name="new.zip", tags=["测试", tag])
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            repeats = list(pool.map(repeat, ["乙", "丙"]))
+        with patch.object(index, "publish", side_effect=RuntimeError("模拟发布中断")):
+            with self.assertRaisesRegex(RuntimeError, "发布中断"):
+                ledger.work_one()
+        s.setup()
+        ledger.synchronize()
+        archive.cleanup_inputs(startup=True)
+        self.assertTrue(ledger.work_one())
+        self.assertFalse(ledger.work_one())
+        self.assertEqual(list((s.DATA / "incoming").iterdir()), [])
+        for bid, tag in zip(repeats, ["乙", "丙"]):
+            detail = batch(bid)
+            self.assertEqual(detail["reused_archives"], 1)
+            self.assertEqual(detail["summary"], {"重复": 1})
+            (hit,) = index.search(filters={"batches": bid, "tags": ["测试", tag]})[
+                "hits"
+            ]
+            self.assertEqual(hit["version"], original)
+            self.assertEqual(index.search(filters={"tags": ["生产", tag]})["total"], 0)
+        self.assertEqual(index.search()["total"], 1)
+        docs = index.request(
+            "POST", f"/{index.ALIAS}/_search", json={"_source": ["deliveries"]}
+        )
+        self.assertEqual(len(docs["hits"]["hits"][0]["_source"]["deliveries"]), 3)
+        second_shop = self.stage(outer, name="other.zip", shop="另一个车间")
+        self.assertTrue(ledger.work_one())
+        detail = batch(second_shop)
+        self.assertEqual(
+            (detail["reused_archives"], detail["summary"]), (1, {"新增": 1})
+        )
+        self.assertNotEqual(self.status(second_shop)["version"], original)
+        self.assertEqual(index.search(filters={"shop": self.shop})["total"], 1)
+        self.assertEqual(index.search(filters={"shop": "另一个车间"})["total"], 1)
+        self.assertEqual(ledger.read_raw(original)["text"], body.decode())
+
     def test_deleted_choices_do_not_change_index_or_evidence(self):
         from fastapi.testclient import TestClient
         from app.main import app

@@ -23,7 +23,7 @@ export type LogFile = {
   kind: string;
   status: "preview" | "queued" | "publishing" | "done" | "failed" | "rejected";
 };
-export type Detail = Batch & { files: LogFile[] };
+export type Detail = Batch & { files: LogFile[]; reused_archives: number };
 export type Hit = {
   wo_code?: string;
   task_id?: string;
