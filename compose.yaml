@@ -43,6 +43,7 @@ services:
     environment:
       SEARCH_URL: http://search:9200
       FIELD_DATA: /data
+      RETENTION_DAYS: ${RETENTION_DAYS:-90}
       MAX_ARCHIVE_DEPTH: ${MAX_ARCHIVE_DEPTH:-5}
       DASH_URL: http://dashboards:5601/dashboards
     volumes:

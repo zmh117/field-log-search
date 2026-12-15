@@ -32,33 +32,80 @@ import {
 import { api, send, message, type Fields, type Groups } from "@/lib/api";
 import { Warning } from "./shared";
 
-export function useCatalog() {
-  const [groups, setGroups] = useState<Groups>({ 车间: [] });
+const levels = ["环境", "基地", "车间"];
+type LocationPath = [string, string, string];
+type Snapshot = { groups: Groups; paths: LocationPath[] };
+
+// A patch may set several levels together, e.g. a directory-wide assignment.
+export function mergeFields(fields: Fields, patch: Fields) {
+  const next = { ...fields };
+  const changed = levels.findIndex(
+    (name) =>
+      Object.hasOwn(patch, name) &&
+      (fields[name] || "").trim() !== patch[name].trim(),
+  );
+  if (changed >= 0) {
+    for (const name of levels.slice(changed + 1)) delete next[name];
+  }
+  return { ...next, ...patch };
+}
+
+export function resetLocation(fields: Fields) {
+  const next = { ...fields };
+  for (const name of levels) delete next[name];
+  return next;
+}
+
+export function useCatalog(project?: string) {
+  const [snapshot, setSnapshot] = useState<Snapshot & { project?: string }>({
+    groups: { 环境: [], 基地: [], 车间: [] },
+    paths: [],
+  });
   const [error, setError] = useState("");
   const revision = useRef(0);
   const refresh = useCallback(async () => {
     const id = ++revision.current;
     try {
-      const next = await api<Groups>("labels");
+      const next = await api<Snapshot>(
+        "label-catalog?project=" + encodeURIComponent(project ?? ""),
+      );
       if (id === revision.current) {
-        setGroups(next);
+        setSnapshot({ ...next, project });
         setError("");
       }
     } catch (e) {
       if (id === revision.current) setError(message(e));
     }
-  }, []);
+  }, [project]);
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
-  function replace(next: Groups) {
-    revision.current++;
-    setGroups(next);
-    setError("");
-  }
-  return { groups, error, refresh, replace };
+    if (project !== undefined) void refresh();
+  }, [project, refresh]);
+  const paths =
+    project !== undefined && project === snapshot.project ? snapshot.paths : [];
+  return { groups: snapshot.groups, paths, project, error, refresh };
 }
 export type Catalog = ReturnType<typeof useCatalog>;
+
+function optionsFor(catalog: Catalog, fields: Fields, search = false) {
+  const options = { ...catalog.groups };
+  const values = levels.map(() => new Set<string>());
+  for (const path of catalog.paths) {
+    for (const [i, name] of levels.entries()) {
+      if (path[i]) values[i].add(path[i]);
+      const selected = (fields[name] || "").trim();
+      if ((!search || selected) && selected !== path[i]) break;
+    }
+  }
+  for (const [i, name] of levels.entries()) {
+    if (Object.hasOwn(options, name)) options[name] = Array.from(values[i]);
+  }
+  const names = [
+    ...levels.filter((n) => Object.hasOwn(options, n)),
+    ...Object.keys(options).filter((n) => !levels.includes(n)),
+  ];
+  return names.map((name) => [name, options[name]] as const);
+}
+
 export function Combo({
   label,
   values,
@@ -168,6 +215,11 @@ export function Combo({
       >
         <ChevronDown className="size-4" />
       </button>
+      {open && !values.length && !value && (
+        <div className="choices text-sm text-muted-foreground" role="status">
+          <div className="px-2 py-1.5">暂无候选，可直接输入</div>
+        </div>
+      )}
       {expanded && (
         <div className="choices" id={list} role="listbox" aria-label={label}>
           {options.map((v, i) => (
@@ -196,6 +248,7 @@ export function FieldsForm({
   search = false,
   prefix = "",
   children,
+  extra,
 }: {
   catalog: Catalog;
   values: Fields;
@@ -203,17 +256,18 @@ export function FieldsForm({
   search?: boolean;
   prefix?: string;
   children?: React.ReactNode;
+  extra?: React.ReactNode;
 }) {
   function field(name: string) {
     return Object.hasOwn(values, name) ? values[name] : "";
   }
   function change(name: string, v: string) {
-    set({ ...values, [name]: v });
+    set(mergeFields(values, { [name]: v }));
   }
   return (
     <div className="field-grid">
       {children}
-      {Object.entries(catalog.groups).map(([name, choices]) => (
+      {optionsFor(catalog, values, search).map(([name, choices]) => (
         <div className="field" key={name}>
           <label htmlFor={prefix + name}>{name}</label>
           <Combo
@@ -228,6 +282,7 @@ export function FieldsForm({
           />
         </div>
       ))}
+      {extra}
       <div className="field free-tags">
         <label htmlFor={prefix + "tags"}>{search ? "标签" : "文件标签"}</label>
         <div className="relative">
@@ -246,11 +301,28 @@ export function FieldsForm({
 }
 export function ManageLabels({
   catalog,
+  projectName,
+  initial,
   removed,
 }: {
   catalog: Catalog;
-  removed: (name: string) => void;
+  projectName?: string;
+  initial: Fields;
+  removed: (update: (fields: Fields) => Fields) => void;
 }) {
+  const [branch, setBranch] = useState<Fields>({});
+  const options = optionsFor(catalog, branch);
+  function selectParent(name: string, value: string) {
+    setBranch((prev) => mergeFields(prev, { [name]: value }));
+  }
+  function path(name: string) {
+    return [
+      projectName,
+      ...levels.slice(0, levels.indexOf(name)).map((k) => branch[k]),
+    ]
+      .filter(Boolean)
+      .join(" / ");
+  }
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
   const [remove, setRemove] = useState<{ name: string; value?: string }>();
@@ -262,24 +334,57 @@ export function ManageLabels({
     setError("");
     setPending(true);
     try {
-      const next = await send<Groups>(
+      const { name, value } = item;
+      const scoped = !!value && levels.includes(name);
+      await send(
         "labels",
-        item,
+        scoped
+          ? {
+              ...item,
+              project: catalog.project,
+              environment: branch.环境,
+              base: branch.基地,
+            }
+          : item,
         deleting ? "DELETE" : "POST",
       );
-      catalog.replace(next);
-      if (deleting && !item.value) removed(item.name);
+      await catalog.refresh();
+      if (deleting) {
+        const omit = (fields: Fields) => {
+          if (value) {
+            if ((fields[name] || "").trim() !== value) return fields;
+            if (
+              scoped &&
+              levels
+                .slice(0, levels.indexOf(name))
+                .some((k) => (fields[k] || "").trim() !== (branch[k] || ""))
+            )
+              return fields;
+          }
+          const next = mergeFields(fields, { [name]: "" });
+          delete next[name];
+          return next;
+        };
+        removed(omit);
+        setBranch(omit);
+      } else if (value && (name === "环境" || name === "基地")) {
+        selectParent(name, value);
+      }
       form?.reset();
     } catch (e) {
       setError(message(e));
+      void catalog.refresh();
     } finally {
       setPending(false);
     }
   }
   function add(name?: string) {
+    const scoped = !!name && levels.includes(name);
+    const disabled = pending || (scoped && !catalog.project);
     const title = name ? "添加" + name + "候选值" : "新标签名";
     return (
       <form
+        key={scoped ? path(name) : name}
         className="flex items-center gap-2"
         onSubmit={(e) => {
           e.preventDefault();
@@ -290,12 +395,19 @@ export function ManageLabels({
       >
         <Input
           required
+          disabled={disabled}
           name="text"
           maxLength={name ? 80 : 32}
           aria-label={title}
-          placeholder={name ? "输入新候选值" : "输入标签名，例如产线"}
+          placeholder={
+            scoped
+              ? "输入新" + name
+              : name
+                ? "输入新候选值"
+                : "输入标签名，例如产线"
+          }
         />
-        <Button variant={name ? "outline" : "default"} disabled={pending}>
+        <Button variant="outline" disabled={disabled}>
           <Plus />
           {name ? "添加选项" : "添加标签"}
         </Button>
@@ -307,6 +419,14 @@ export function ManageLabels({
       onOpenChange={(open) => {
         if (open) {
           setError("");
+          const env = initial.环境?.trim() || "";
+          const site = initial.基地?.trim() || "";
+          setBranch({
+            环境: catalog.paths.some(([e]) => e === env) ? env : "",
+            基地: catalog.paths.some(([e, b]) => e === env && b === site)
+              ? site
+              : "",
+          });
           void catalog.refresh();
         }
       }}
@@ -325,20 +445,32 @@ export function ManageLabels({
       </DialogTrigger>
       <DialogContent className="max-h-[90dvh] gap-4 overflow-hidden p-0 sm:max-w-[552px] flex flex-col">
         <DialogHeader className="px-6 pt-6 text-left">
-          <DialogTitle>管理标签</DialogTitle>
+          <DialogTitle className="flex items-center gap-3 pr-6">
+            <span className="shrink-0">管理标签</span>
+            <span
+              className="truncate text-sm font-medium text-primary"
+              title={projectName}
+            >
+              {projectName ? "项目 · " + projectName : "请先选择项目"}
+            </span>
+          </DialogTitle>
           <DialogDescription className="mt-1 leading-6">
-            团队共享标签和选项。删除后，已导入的日志仍可按原值查询。
+            点选环境后管理基地，点选基地后管理车间。再次点击可取消选择。
           </DialogDescription>
         </DialogHeader>
-        <div className="px-6">
-          {add()}
-          <Warning text={error || catalog.error} />
-        </div>
+        {(error || catalog.error) && (
+          <div className="px-6">
+            <Warning text={error || catalog.error} />
+          </div>
+        )}
         <div className="divide-y overflow-y-auto border-y bg-muted/30 px-6">
-          {Object.entries(catalog.groups).map(([name, items]) => (
-            <div key={name} className="py-4">
-              <div className="flex items-center justify-between gap-2">
+          {options.map(([name, items]) => (
+            <div key={name} className="py-3">
+              <div className="flex items-center gap-3">
                 <strong className="break-all text-sm">{name}</strong>
+                <span className="min-w-0 flex-1 break-all text-xs text-muted-foreground">
+                  {levels.includes(name) ? path(name) : "所有项目共享"}
+                </span>
                 {name === "车间" ? (
                   <span className="text-xs text-muted-foreground">
                     归属必填
@@ -357,10 +489,26 @@ export function ManageLabels({
                   </Button>
                 )}
               </div>
-              <div className="my-2.5 flex flex-wrap gap-2">
+              <div className="my-2 flex flex-wrap gap-2">
                 {items.map((v) => (
                   <span className="chip" key={v}>
-                    {v}
+                    {name === "环境" || name === "基地" ? (
+                      <button
+                        type="button"
+                        disabled={pending}
+                        aria-pressed={branch[name] === v}
+                        onClick={() =>
+                          selectParent(name, branch[name] === v ? "" : v)
+                        }
+                      >
+                        {branch[name] === v && (
+                          <Check className="mr-1 inline size-3.5" />
+                        )}
+                        {v}
+                      </button>
+                    ) : (
+                      v
+                    )}
                     <button
                       disabled={pending}
                       aria-label={"删除" + name + "候选值" + v}
@@ -380,9 +528,10 @@ export function ManageLabels({
             </div>
           ))}
         </div>
-        <div className="flex justify-end px-6 pb-4">
+        <div className="flex flex-wrap items-center justify-end gap-4 px-6 pb-4">
+          <div className="min-w-56 flex-1">{add()}</div>
           <DialogClose asChild>
-            <Button>完成</Button>
+            <Button disabled={pending}>完成</Button>
           </DialogClose>
         </div>
       </DialogContent>
@@ -398,10 +547,19 @@ export function ManageLabels({
               删除{remove?.value ? "候选值" : "标签"}？
             </AlertDialogTitle>
             <AlertDialogDescription className="break-all">
-              将为所有同事移除「{remove?.name}」
-              {remove?.value
-                ? "中的「" + remove.value + "」"
-                : "和它的全部选项"}
+              {remove?.value && levels.includes(remove.name)
+                ? "将移除「" +
+                  path(remove.name) +
+                  " / " +
+                  remove.value +
+                  "」" +
+                  (remove.name === "车间" ? "" : "和其下级候选")
+                : "将从所有项目移除「" +
+                  remove?.name +
+                  "」" +
+                  (remove?.value
+                    ? "中的「" + remove.value + "」"
+                    : "和它的全部选项及下级候选")}
               。已导入的日志不受影响。
             </AlertDialogDescription>
           </AlertDialogHeader>

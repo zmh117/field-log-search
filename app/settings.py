@@ -7,13 +7,25 @@ from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from pydantic import PositiveInt
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
 from . import labels
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+class RetentionSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=ROOT / ".env", env_ignore_empty=True, extra="ignore"
+    )
+    RETENTION_DAYS: PositiveInt = 90
+
+
 DATA = Path(os.getenv("FIELD_DATA", ROOT / ".data"))
 CONFIG = Path(os.getenv("PROJECT_CONFIG", ROOT / "config/projects.json"))
 ZONE = ZoneInfo(os.getenv("FIELD_TZ", "Asia/Shanghai"))
-KEEP = int(os.getenv("RETENTION_DAYS", "90"))
+KEEP = RetentionSettings().RETENTION_DAYS
 READ_BYTES = int(os.getenv("READ_BYTES", "16384"))
 MAX_FILE = int(os.getenv("MAX_FILE_BYTES", str(256 * 1024**2)))
 MAX_BATCH = int(os.getenv("MAX_BATCH_BYTES", str(2 * 1024**3)))

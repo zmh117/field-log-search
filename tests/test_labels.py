@@ -49,15 +49,21 @@ class SharedLabels(unittest.TestCase):
             db = sqlite3.connect(s.DATA / "ledger.sqlite")
             with db:
                 db.execute(
-                    "CREATE TABLE files(id TEXT, batch TEXT, status TEXT, shop TEXT, version TEXT)"
+                    "CREATE TABLE files(id TEXT, batch TEXT, status TEXT, shop TEXT, version TEXT, tags TEXT)"
                 )
                 db.execute(
-                    "INSERT INTO files VALUES('old', 'archive', 'done', '现场旧车间', 'v1')"
+                    "INSERT INTO files VALUES('old', 'archive', 'done', '现场旧车间', 'v1','[]')"
                 )
+                db.execute(
+                    "CREATE TABLE batches(id TEXT PRIMARY KEY,project TEXT,created REAL)"
+                )
+                db.execute("INSERT INTO batches VALUES('archive','甲',1)")
             db.close()
             s.setup()
             self.assertIn("现场旧车间", list_labels()["车间"])
-            self.remove(name="车间", value="现场旧车间").raise_for_status()
+            self.remove(
+                name="车间", value="现场旧车间", project="甲"
+            ).raise_for_status()
             s.setup()
             self.assertNotIn("现场旧车间", list_labels()["车间"])
             with s.database() as db:
@@ -98,15 +104,18 @@ class SharedLabels(unittest.TestCase):
         ]
         self.a.post(path + "/confirm", json=payload).raise_for_status()
         self.assertIn("观澜001", self.b.get("/api/labels").json()["车间"])
-        self.assertIn("观澜001", list_projects()["乙"]["workshops"])
+        self.assertNotIn("观澜001", list_projects()["乙"]["workshops"])
+        self.assertIn("观澜001", list_projects()["甲"]["workshops"])
         self.assertEqual(list_labels()["环境"], ["生产"])
         before = self.b.get(path).json()
         self.assertEqual(before["files"][0]["shop"], "观澜001")
         self.assertCountEqual(
             before["files"][0]["tags"], ["环境=生产", "基地=深圳", "产线=一线", "排查"]
         )
-        for shop in ["默认车间", "观澜001"]:
-            self.remove(name="车间", value=shop).raise_for_status()
+        self.remove(project="甲", name="车间", value="默认车间").raise_for_status()
+        self.remove(
+            project="甲", environment="生产", base="深圳", name="车间", value="观澜001"
+        ).raise_for_status()
         self.remove(name="产线").raise_for_status()
         self.remove(name="基地").raise_for_status()
         s.setup()
@@ -158,3 +167,111 @@ class SharedLabels(unittest.TestCase):
                 result.result().raise_for_status()
         self.assertEqual(list_labels()["车间"].count("观澜001"), 1)
         self.assertEqual(list_labels()["环境"], ["生产"])
+
+    def test_scoped_menu_edit_rename_and_branch_deletion(self):
+        def add(name, value, env="", base="", project="甲"):
+            return self.a.post(
+                "/api/labels",
+                json={
+                    "name": name,
+                    "value": value,
+                    "project": project,
+                    "environment": env,
+                    "base": base,
+                },
+            )
+
+        for env in ("测试环境", "生产环境", "验证环境"):
+            add("环境", env).raise_for_status()
+        for env, site, shop in [
+            ("测试环境", "枣庄", "提取车间"),
+            ("测试环境", "郴州", "包装车间"),
+            ("生产环境", "枣庄", "生产车间"),
+        ]:
+            add("基地", site, env).raise_for_status()
+            add("车间", shop, env, site).raise_for_status()
+        self.assertEqual(add("基地", "孤立基地", "不存在").status_code, 400)
+        self.assertEqual(add("车间", "孤立车间", "验证环境", "枣庄").status_code, 400)
+        self.assertEqual(add("环境", "孤立环境", project="").status_code, 400)
+        self.assertEqual(list(list_labels("甲")), ["环境", "基地", "车间"])
+        self.assertCountEqual(
+            list_labels("甲")["环境"], ["测试环境", "生产环境", "验证环境"]
+        )
+        self.assertEqual(list_labels("乙"), {"环境": [], "基地": [], "车间": []})
+        self.assertEqual(list_labels("甲", "测试环境")["基地"], ["枣庄", "郴州"])
+        self.assertEqual(list_labels("甲", "测试环境", "枣庄")["车间"], ["提取车间"])
+        self.assertEqual(list_labels("甲", "验证环境")["车间"], [])
+        self.assertEqual(
+            list_labels("甲", base="枣庄")["车间"], ["提取车间", "生产车间"]
+        )
+        self.a.patch(
+            "/api/projects",
+            json={"name": "甲", "project_key": "甲", "new_name": "三九"},
+        ).raise_for_status()
+        params = {"project": "三九", "environment": "测试环境", "base": "枣庄"}
+        self.assertEqual(
+            self.b.get("/api/labels", params=params).json()["车间"], ["提取车间"]
+        )
+        self.remove(
+            project="三九", name="基地", value="枣庄", environment="测试环境"
+        ).raise_for_status()
+        self.assertEqual(list_labels("三九", "测试环境")["基地"], ["郴州"])
+        self.assertEqual(list_labels("三九", "生产环境", "枣庄")["车间"], ["生产车间"])
+        self.remove(project="三九", name="环境", value="测试环境").raise_for_status()
+        s.setup()
+        paths = self.b.get("/api/label-catalog", params={"project": "三九"}).json()[
+            "paths"
+        ]
+        self.assertFalse(any(row[0] == "测试环境" for row in paths))
+        self.assertIn(["生产环境", "枣庄", "生产车间"], paths)
+        self.assertIn(["", "", "默认车间"], paths)
+
+    def test_per_file_paths_never_cross_and_removed_choices_leave_snapshots(self):
+        path, files = self.preview(self.a, count=3)
+        items = [
+            {"id": file["id"], "shop": shop, "labels": {"环境": env, "基地": base}}
+            for file, (env, base, shop) in zip(
+                files,
+                [
+                    ("测试环境", "枣庄", "提取车间"),
+                    ("测试环境", "郴州", "包装车间"),
+                    ("生产环境", "枣庄", "生产车间"),
+                ],
+            )
+        ]
+        self.assertFalse(list_labels("甲")["环境"])
+        self.a.post(path + "/confirm", json=items).raise_for_status()
+        snapshot = self.b.get(path).json()
+        self.assertEqual(list_labels("甲", "测试环境", "枣庄")["车间"], ["提取车间"])
+        self.assertEqual(list_labels("甲", "生产环境", "郴州")["车间"], [])
+        self.assertEqual(list_labels("甲", "测试环境", "郴州")["车间"], ["包装车间"])
+        self.remove(project="甲", name="环境", value="测试环境").raise_for_status()
+        s.setup()
+        self.assertEqual(self.b.get(path).json(), snapshot)
+        self.assertEqual(list_labels("甲", "测试环境")["车间"], [])
+        self.assertEqual(list_labels("甲", "生产环境")["车间"], ["生产车间"])
+
+    def test_upgrade_scopes_only_known_pairs_and_keeps_deleted_values_removed(self):
+        with s.database() as db:
+            db.execute("DROP TABLE locations")
+            db.executemany(
+                "INSERT INTO label_choices VALUES(?,?)",
+                [
+                    ("环境", "测试"),
+                    ("基地", "枣庄"),
+                    ("车间", "提取"),
+                    ("车间", "默认车间"),
+                ],
+            )
+            db.execute("INSERT INTO batches VALUES('old','乙',1)")
+            db.execute(
+                """INSERT INTO files(id,batch,shop,tags) VALUES('1','old','提取','["环境=测试","基地=枣庄"]')"""
+            )
+            db.execute(
+                """INSERT INTO files(id,batch,shop,tags) VALUES('2','old','已删除车间','[]')"""
+            )
+        s.setup()
+        self.assertEqual(list_labels("乙", "测试", "枣庄")["车间"], ["提取"])
+        self.assertEqual(list_labels("甲")["车间"], ["默认车间"])
+        self.assertEqual(list_labels("甲")["环境"], [])
+        self.assertNotIn("已删除车间", list_labels()["车间"])

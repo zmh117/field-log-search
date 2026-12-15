@@ -24,7 +24,7 @@ import {
   type LogFile,
   type Fields,
 } from "@/lib/api";
-import { FieldsForm, ManageLabels, useCatalog } from "./labels";
+import { FieldsForm, ManageLabels, mergeFields, useCatalog } from "./labels";
 import { Busy, CopyId, Steps, Title, Warning } from "./shared";
 
 const state = {
@@ -43,8 +43,10 @@ function filled(fields: Fields): Fields {
   );
 }
 function summarize(fields: Fields) {
-  const { 车间: shop, 文件标签: tags, ...labels } = filled(fields);
+  const { 环境, 基地, 车间: shop, 文件标签: tags, ...labels } = filled(fields);
   return [
+    环境,
+    基地,
     shop || "待指定车间",
     ...Object.entries(labels).map(([k, v]) => k + "=" + v),
     tags,
@@ -101,24 +103,25 @@ function FileEditor({
           catalog={catalog}
           prefix={file.id + "-"}
           set={set}
-        >
-          <label className="field">
-            <span>来源标识（可选）</span>
-            <Input
-              maxLength={250}
-              placeholder="未知命名文件跨批复用"
-              value={source}
-              onChange={(e) => setSource(e.target.value)}
-            />
-          </label>
-        </FieldsForm>
+          extra={
+            <label className="field">
+              <span>来源标识（可选）</span>
+              <Input
+                maxLength={250}
+                placeholder="未知命名文件跨批复用"
+                value={source}
+                onChange={(e) => setSource(e.target.value)}
+              />
+            </label>
+          }
+        />
       )}
     </details>
   );
 }
 export function BatchPage({ id, initial }: { id: string; initial: Fields }) {
-  const catalog = useCatalog();
   const [batch, setBatch] = useState<Detail>();
+  const catalog = useCatalog(batch?.project_key);
   const [error, setError] = useState("");
   const [updates, setUpdates] = useState<Record<string, Fields>>({});
   const [defaults, setDefaults] = useState(initial);
@@ -154,12 +157,7 @@ export function BatchPage({ id, initial }: { id: string; initial: Fields }) {
       clearTimeout(timer);
     };
   }, [id, reload]);
-  const drop = useCallback((name: string) => {
-    const omit = (v: Fields) => {
-      const next = { ...v };
-      delete next[name];
-      return next;
-    };
+  const drop = useCallback((omit: (fields: Fields) => Fields) => {
     setBulk(omit);
     setDefaults(omit);
     setUpdates((prev) =>
@@ -193,9 +191,9 @@ export function BatchPage({ id, initial }: { id: string; initial: Fields }) {
     }
     const next = { ...updates };
     for (const f of matches)
-      next[f.id] = { ...(updates[f.id] || defaults), ...patch };
+      next[f.id] = mergeFields(updates[f.id] || defaults, patch);
     setUpdates(next);
-    setNote("已应用到 " + matches.length + " 个文件，其他字段保持原值。");
+    setNote("已应用到 " + matches.length + " 个文件，请核对车间。");
     setBulk({});
     setError("");
   }
@@ -244,7 +242,12 @@ export function BatchPage({ id, initial }: { id: string; initial: Fields }) {
             </div>
           </div>
           {pending.length ? (
-            <ManageLabels catalog={catalog} removed={drop} />
+            <ManageLabels
+              catalog={catalog}
+              projectName={batch.project}
+              initial={defaults}
+              removed={drop}
+            />
           ) : (
             <Button asChild>
               <a href={"?page=search&batches=" + id}>
@@ -286,7 +289,7 @@ export function BatchPage({ id, initial }: { id: string; initial: Fields }) {
               </Button>
             </div>
             <p role="status" className="text-xs text-muted-foreground">
-              {note || "只更新填写过的字段，可展开单个文件继续调整。"}
+              {note || "修改环境或基地会清空未重新指定的下级，可逐个文件调整。"}
             </p>
           </div>
         )}

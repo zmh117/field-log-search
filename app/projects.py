@@ -1,6 +1,6 @@
 """Editable shared names. Batches, log origins, OpenSearch and SVN use the original key."""
 
-from . import labels, settings as s
+from . import settings as s
 
 
 def resolve(db, project, *, active=False):
@@ -25,18 +25,16 @@ def names():
 
 def catalog(db, include_deleted=False):
     config = s.projects()
-    shops = [
-        row[0]
-        for row in db.execute(
-            "SELECT value FROM label_choices WHERE name=? ORDER BY value",
-            (labels.SHOP,),
-        )
-    ]
+    shops = {}
+    for key, shop in db.execute(
+        "SELECT DISTINCT project_key,shop FROM locations WHERE shop<>'' ORDER BY shop"
+    ):
+        shops.setdefault(key, []).append(shop)
     return {
         name: {
             "project_key": project_key,
             "deleted": bool(deleted),
-            "workshops": shops,
+            "workshops": shops.get(project_key, []),
             "sources": list(config.get(project_key, {}).get("sources", {})),
         }
         for project_key, name, deleted in db.execute(

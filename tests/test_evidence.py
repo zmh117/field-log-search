@@ -1,6 +1,7 @@
 """Regression tests for rotation, byte retention and stable references, without a search node."""
 
 import io
+import os
 import shutil
 import subprocess
 import tempfile
@@ -10,6 +11,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+from pydantic import ValidationError
 
 from app import archive, index, ledger, settings as s, source
 
@@ -65,6 +68,75 @@ class EvidenceTests(unittest.TestCase):
             if d["retired"] == index.FOREVER and d["valid_from"] <= ms < d["expires"]
         ]
 
+    def test_retention_setting_default_override_and_validation(self):
+        env = s.DATA / ".env"
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(s.RetentionSettings(_env_file=env).RETENTION_DAYS, 90)
+            env.write_text("FIELD_BIND=127.0.0.1\nRETENTION_DAYS=30\n")
+            self.assertEqual(s.RetentionSettings(_env_file=env).RETENTION_DAYS, 30)
+            with patch.dict(os.environ, RETENTION_DAYS="7"):
+                self.assertEqual(s.RetentionSettings(_env_file=env).RETENTION_DAYS, 7)
+            for invalid in ("0", "-1", "1.5", "abc"):
+                env.write_text("RETENTION_DAYS=" + invalid)
+                with self.assertRaisesRegex(ValidationError, "RETENTION_DAYS"):
+                    s.RetentionSettings(_env_file=env)
+
+    def test_shorter_retention_preserves_old_prefix_only(self):
+        first = b"[2026-09-01 01:00:00 tid=1] [INFO] original\n"
+        with patch.object(s, "KEEP", 30):
+            old = self.put(first, 0)[0]
+        with patch.object(s, "KEEP", 1):
+            self.assertEqual(self.put(first, 1)[:2], (old, "重复"))
+            new = self.put(first + b"temporary continuation\n", 1)[0]
+        self.assertIn("temporary", self.visible(1)[0]["preview"])
+        midnight = (self.day + timedelta(days=2)).replace(hour=0)
+        ledger.cleanup(midnight)
+        self.assertEqual(ledger.read_raw(new, at=midnight)["text"], first.decode())
+        (remaining,) = self.visible(2)
+        self.assertEqual(remaining["preview"], first.decode())
+        self.assertEqual(remaining["last_line"], 1)
+        self.assertEqual(len(self.visible(29)), 1)
+        self.assertFalse(self.visible(30))
+
+    def test_expired_middle_does_not_join_unrelated_bytes(self):
+        first = b"[2026-09-01 01:00:00 tid=1] [INFO] original\n"
+        middle = first + b"short-lived\n"
+        with patch.object(s, "KEEP", 30):
+            self.put(first, 0)
+        with patch.object(s, "KEEP", 1):
+            self.put(middle, 1)
+        with patch.object(s, "KEEP", 7):
+            version = self.put(middle + b"continued\n", 2)[0]
+        now = self.day + timedelta(days=3)
+        ledger.cleanup(now)
+        self.assertCountEqual(
+            [d["preview"] for d in self.visible(3)], [first.decode(), "continued\n"]
+        )
+        with patch.object(s, "now", return_value=now):
+            self.assertEqual(ledger.read_raw(version)["text"], first.decode())
+            self.assertEqual(ledger.read_raw(version, 3)["text"], "continued\n")
+            with self.assertRaises(LookupError):
+                ledger.context(version, 2)
+            self.assertEqual(ledger.context(version, 1)["records"][0]["last_line"], 1)
+            self.assertEqual(ledger.context(version, 3)["records"][0]["line"], 3)
+
+    def test_staging_cleanup_uses_configured_days(self):
+        with s.database() as db:
+            for name, age in [("preview", 4), ("failed", 4), ("recent", 2)]:
+                (s.DATA / "incoming" / name).write_bytes(b"pending")
+                db.execute(
+                    "INSERT INTO files(id,status,created) VALUES(?,?,?)",
+                    (
+                        name,
+                        "failed" if name == "failed" else "preview",
+                        (self.day - timedelta(days=age)).timestamp(),
+                    ),
+                )
+        with patch.object(s, "KEEP", 3):
+            ledger.cleanup(self.day)
+        self.assertEqual([p.name for p in (s.DATA / "incoming").iterdir()], ["recent"])
+
+    @patch.object(s, "KEEP", 90)
     def test_append_across_midnight_then_rotate(self):
         a = b"[2026-09-01 10:01:00.123 tid=-12] [INFO] first\nold data"
         b = b" and new bytes\n[2026-09-02 11:00:00.000 tid=1] [INFO] next\n"

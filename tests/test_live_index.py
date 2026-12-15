@@ -299,8 +299,17 @@ class IndexIntegration(unittest.TestCase):
         self.assertEqual(
             index.search(filters={"tags": ["环境=生产", "基地=其他"]})["total"], 0
         )
-        for item in [{"name": "车间", "value": "观澜001"}, {"name": "环境"}]:
-            client.request("DELETE", "/api/labels", json=item).raise_for_status()
+        scope = {"project": self.project, "environment": "生产", "base": "深圳"}
+        self.assertEqual(
+            client.get("/api/labels", params=scope).json()["车间"], ["观澜001"]
+        )
+        client.request(
+            "DELETE", "/api/labels", json={**scope, "name": "车间", "value": "观澜001"}
+        ).raise_for_status()
+        self.assertEqual(client.get("/api/labels", params=scope).json()["车间"], [])
+        client.request(
+            "DELETE", "/api/labels", json={"name": "环境"}
+        ).raise_for_status()
         s.setup()
         self.assertEqual(client.post("/api/search", json=query).json(), before)
         self.assertEqual(
@@ -347,9 +356,30 @@ class IndexIntegration(unittest.TestCase):
         self.assertEqual(self.status(rotation)["kind"], "新分卷")
         self.assertEqual(ledger.read_raw(orig["version"])["text"], initial.decode())
 
+    def test_shorter_retention_expires_appended_suffix_first(self):
+        first = b"[2026-01-01 01:00:00.000 tid=1] [INFO] surviving prefix\n"
+        now = s.now()
+        self.stage(first)
+        with (
+            patch.object(s, "KEEP", 30),
+            patch.object(s, "now", return_value=now - timedelta(days=3)),
+        ):
+            ledger.work_one()
+        bid = self.stage(first + b"expired suffix\n")
+        with (
+            patch.object(s, "KEEP", 1),
+            patch.object(s, "now", return_value=now - timedelta(days=2)),
+        ):
+            ledger.work_one()
+        self.assertEqual(self.status(bid)["kind"], "追加")
+        self.assertEqual(index.search(["expired suffix"])["total"], 0)
+        ledger.cleanup()
+        (hit,) = index.search(["surviving prefix"])["hits"]
+        self.assertEqual(ledger.read_raw(hit["version"])["text"], first.decode())
+
     def test_retention_with_expired_prefix(self):
         first = b"[2026-01-01 01:00:00.000 tid=1] [INFO] very_old"
-        day = s.now() - timedelta(days=90)
+        day = s.now() - timedelta(days=s.KEEP)
         bid = self.stage(first)
         with patch.object(s, "now", return_value=day):
             ledger.work_one()

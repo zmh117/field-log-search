@@ -24,7 +24,7 @@ import {
   type Cursor,
 } from "@/lib/api";
 import { useProjects } from "./projects";
-import { useCatalog, Combo, FieldsForm } from "./labels";
+import { useCatalog, Combo, FieldsForm, resetLocation } from "./labels";
 import { Busy, Title, Warning } from "./shared";
 
 const businessFields = {
@@ -34,7 +34,6 @@ const businessFields = {
   station: "工位",
 };
 const filters = {
-  project: "项目",
   process: "进程",
   instance: "实例",
   batches: "上传批次",
@@ -53,7 +52,7 @@ function start(params = new URLSearchParams()): Form {
     since: "",
     until: "",
     filters: Object.fromEntries(
-      Object.keys(filters).map((k) => [k, params.get(k) || ""]),
+      ["project", ...Object.keys(filters)].map((k) => [k, params.get(k) || ""]),
     ),
     fields: {
       车间: params.get("shop") || "",
@@ -87,7 +86,7 @@ export function Logs({ params }: { params: URLSearchParams }) {
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const query = useRef(form);
-  const catalog = useCatalog();
+  const catalog = useCatalog(form.filters.project.trim());
   async function run(next: Form, after: unknown[] | null = null) {
     setBusy(true);
     setError("");
@@ -157,34 +156,44 @@ export function Logs({ params }: { params: URLSearchParams }) {
             set={(fields) => setForm({ ...form, fields })}
             prefix="filter-"
             search
+            extra={Object.entries(filters).map(([k, label]) => (
+              <div className="field" key={k}>
+                <label htmlFor={"f-" + k}>{label}</label>
+                <Input
+                  id={"f-" + k}
+                  placeholder="不限"
+                  value={form.filters[k] || ""}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      filters: { ...form.filters, [k]: e.target.value },
+                    })
+                  }
+                />
+              </div>
+            ))}
           >
-            {Object.entries(filters).map(([k, label]) => {
-              const set = (value: string) =>
-                setForm({ ...form, filters: { ...form.filters, [k]: value } });
-              return (
-                <div className="field" key={k}>
-                  <label htmlFor={"f-" + k}>{label}</label>
-                  {k === "project" ? (
-                    <Combo
-                      id="f-project"
-                      label={label}
-                      placeholder="全部项目"
-                      values={projects.rows.map((p) => p.name)}
-                      refresh={projects.refresh}
-                      value={form.filters[k] || ""}
-                      onChange={set}
-                    />
-                  ) : (
-                    <Input
-                      id={"f-" + k}
-                      placeholder="不限"
-                      value={form.filters[k] || ""}
-                      onChange={(e) => set(e.target.value)}
-                    />
-                  )}
-                </div>
-              );
-            })}
+            <div className="field">
+              <label htmlFor="f-project">项目</label>
+              <Combo
+                id="f-project"
+                label="项目"
+                placeholder="全部项目"
+                values={projects.rows.map((p) => p.name)}
+                refresh={projects.refresh}
+                value={form.filters.project}
+                onChange={(project) =>
+                  setForm({
+                    ...form,
+                    filters: { ...form.filters, project },
+                    fields:
+                      project === form.filters.project
+                        ? form.fields
+                        : resetLocation(form.fields),
+                  })
+                }
+              />
+            </div>
           </FieldsForm>
           <div className="flex flex-wrap items-end gap-4">
             <label className="field flex-auto">

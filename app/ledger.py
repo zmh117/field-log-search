@@ -3,7 +3,8 @@ import hashlib
 import json
 import re
 import shutil
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
+from itertools import groupby
 from pathlib import Path
 
 from . import index, mes, projects
@@ -180,6 +181,24 @@ def add_membership(gen, size, row, seq):
     )
 
 
+def record_windows(pieces, start, end):
+    """Index each contiguous part only while all of its bytes are live."""
+    # Shortening retention can make a later append expire before its prefix.
+    pending = [(0, pieces)]
+    while pending:
+        valid_from, span = pending.pop()
+        expires = min(p["expiry"] for p in span)
+        yield (
+            max(start, span[0]["start"]),
+            min(end, span[-1]["stop"]),
+            valid_from,
+            expires,
+        )
+        for survives, group in groupby(span, lambda p: p["expiry"] > expires):
+            if survives:
+                pending.append((expires, list(group)))
+
+
 def ingest(db, row, path, at, seq=1):
     origin, process, instance = source_fields(row)
     previous = list(
@@ -261,21 +280,28 @@ def ingest(db, row, path, at, seq=1):
                         )
                     except ValueError:
                         warnings.add("部分正文时间无效")
-                i = bisect_right(starts, start) - 1
-                valid_from = 0
-                while i < len(existing) and existing[i]["start"] < end:
-                    edge = existing[i]
-                    expires = edge["expiry"]
-                    cut = max(start, edge["start"])
-                    key = digest(vid, start, cut)
+                first = bisect_right(starts, start) - 1
+                if end <= existing[first]["stop"]:
+                    windows = ((start, end, 0, existing[first]["expiry"]),)
+                else:
+                    windows = record_windows(
+                        existing[first : bisect_left(starts, end)], start, end
+                    )
+                for cut, stop, valid_from, expires in windows:
+                    key = (
+                        digest(vid, start, cut)
+                        if stop == end
+                        else digest(vid, start, cut, stop)
+                    )
                     if expires > at.timestamp():
-                        body, charset = decode(data[cut - start :])
+                        fragment = data[cut - start : stop - start]
+                        body, charset = decode(fragment)
                         if charset == "待核对":
                             warnings.add("部分字节无法正常解码")
                         firstline = line + data[: cut - start].count(b"\n")
                         src = SRC.search(body[-1024:])
                         deliveries = [
-                            d for stop, d in old_files if stop > cut and d != current
+                            d for size, d in old_files if size > cut and d != current
                         ] + [current]
                         doc = {
                             "project": row["project"],
@@ -289,7 +315,9 @@ def ingest(db, row, path, at, seq=1):
                             "record_id": key,
                             "offset": cut,
                             "line": firstline,
-                            "last_line": endline,
+                            "last_line": endline
+                            if stop == end
+                            else firstline + fragment[:-1].count(b"\n"),
                             "process": process,
                             "instance": instance,
                             "encoding": charset,
@@ -309,10 +337,6 @@ def ingest(db, row, path, at, seq=1):
                             doc.update(source_path=src[1], source_line=int(src[2]))
                         doc.update(mes.analyze(body, doc["level"]))
                         yield "index", key, doc
-                    valid_from = expires
-                    i += 1
-                    while i < len(existing) and existing[i]["expiry"] == expires:
-                        i += 1
         # Retries may have written the same IDs. Stored immutable start offsets keep them stable.
 
     index.bulk(ops())
@@ -375,6 +399,26 @@ def work_one():
     return True
 
 
+def live_span(db, version, line, at, offset=None):
+    """Never join original bytes across an expired gap or redirect an expired line."""
+    rows = db.execute(
+        """SELECT p.*, v.lines AS last_line FROM pieces p JOIN versions v ON v.id=p.id
+           WHERE p.gen=? AND p.start<? ORDER BY p.start""",
+        (version["gen"], version["size"]),
+    )
+    for live, group in groupby(rows, lambda p: p["expiry"] > at):
+        if live:
+            span = list(group)
+            if offset is not None:
+                if span[0]["start"] <= offset < span[-1]["stop"]:
+                    return span
+            elif span[0]["line"] <= line <= span[-1]["last_line"]:
+                return span
+    if not version["size"] or line > version["lines"]:
+        return []
+    raise LookupError("请求的原文范围已过期")
+
+
 def read_raw(version, line=1, count=20, offset=None, at=None, *, byte_limit=None):
     if line < 1 or count < 1 or offset is not None and offset < 0:
         raise ValueError("行号或偏移量无效")
@@ -383,22 +427,12 @@ def read_raw(version, line=1, count=20, offset=None, at=None, *, byte_limit=None
         v = db.execute("SELECT * FROM versions WHERE id=?", (version,)).fetchone()
         if not v:
             raise ValueError("分卷版本不存在")
-        pieces = db.execute(
-            "SELECT * FROM pieces WHERE gen=? AND start<? ORDER BY start",
-            (v["gen"], v["size"]),
-        ).fetchall()
-        live = [p for p in pieces if p["expiry"] > at]
-        if not live and v["size"]:
-            raise LookupError("证据已过期")
+        live = live_span(db, v, line, at, offset)
         anchor = db.execute(
             "SELECT line,pos FROM anchors WHERE gen=? AND line<=? ORDER BY line DESC LIMIT 1",
             (v["gen"], line),
         ).fetchone()
         base_line, base_pos = anchor if anchor else (1, 0)
-    if live and (
-        line < live[0]["line"] or offset is not None and offset < live[0]["start"]
-    ):
-        raise LookupError("请求的原文范围已过期")
     result = bytearray()
     next_pos = None
     if offset is not None:
@@ -461,7 +495,7 @@ def cleanup(at=None):
                 "SELECT 1 FROM pieces WHERE id=?", (path.name,)
             ).fetchone():
                 path.unlink(missing_ok=True)
-        cutoff = stamp - 90 * 86400
+        cutoff = stamp - s.KEEP * 86400
         db.execute(
             "UPDATE files SET status='rejected',error='暂存文件已过期，请重新上传' WHERE created<? AND status IN ('preview','failed')",
             (cutoff,),
@@ -564,20 +598,15 @@ def context(version, line, before=3, after=3):
         v = db.execute("SELECT * FROM versions WHERE id=?", (version,)).fetchone()
         if not v or line > v["lines"]:
             raise ValueError("分卷版本或行号不存在")
-        live = db.execute(
-            """SELECT line FROM pieces WHERE gen=? AND start<? AND expiry>?
-          ORDER BY start LIMIT 1""",
-            (v["gen"], v["size"], at.timestamp()),
-        ).fetchone()
-        if not live or line < live["line"]:
-            raise LookupError("请求的原文范围已过期")
-        first = live["line"]
+        live = live_span(db, v, line, at.timestamp())
+        first = live[0]["line"]
+        stop = live[-1]["stop"]
         starts = [
             r[0]
             for r in db.execute(
                 """SELECT line FROM anchors
           WHERE gen=? AND line BETWEEN ? AND ? AND pos<? ORDER BY line DESC LIMIT ?""",
-                (v["gen"], first, line, v["size"], before + 1),
+                (v["gen"], first, line, stop, before + 1),
             )
         ][::-1]
         # An expired prefix can leave a continuation without its original header.
@@ -589,11 +618,13 @@ def context(version, line, before=3, after=3):
             for r in db.execute(
                 """SELECT line FROM anchors
           WHERE gen=? AND line>? AND pos<? ORDER BY line LIMIT ?""",
-                (v["gen"], line, v["size"], after + 1),
+                (v["gen"], line, stop, after + 1),
             )
         ]
         starts.extend(following[:after])
-        starts.append(following[after] if len(following) > after else v["lines"] + 1)
+        starts.append(
+            following[after] if len(following) > after else live[-1]["last_line"] + 1
+        )
     records = []
     for start, end in zip(starts, starts[1:]):
         part = read_raw(

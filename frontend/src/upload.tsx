@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
   FileArchive,
@@ -20,7 +20,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { api, message, fileSize, type Fields } from "@/lib/api";
-import { FieldsForm, ManageLabels, useCatalog } from "./labels";
+import { FieldsForm, ManageLabels, resetLocation, useCatalog } from "./labels";
 import { ManageProjects, useProjects } from "./projects";
 import { HistoryList } from "./history";
 import { Warning, Steps, Title } from "./shared";
@@ -37,7 +37,10 @@ export function Upload({ preview }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const input = useRef<HTMLInputElement>(null);
-  const catalog = useCatalog();
+  const catalog = useCatalog(project || undefined);
+  useEffect(() => {
+    setFields(resetLocation);
+  }, [project]);
   function add(files: FileList | null) {
     if (!files?.length || busy) return;
     setError("");
@@ -187,14 +190,13 @@ export function Upload({ preview }: Props) {
               <div className="ml-auto flex items-center gap-3 max-[440px]:[&_svg]:hidden">
                 <ManageProjects projects={projects} disabled={busy} />
                 <ManageLabels
+                  key={project}
                   catalog={catalog}
-                  removed={(name) =>
-                    setFields((current) => {
-                      const next = { ...current };
-                      delete next[name];
-                      return next;
-                    })
+                  projectName={
+                    active.find((p) => p.project_key === project)?.name
                   }
+                  initial={fields}
+                  removed={setFields}
                 />
               </div>
             </div>

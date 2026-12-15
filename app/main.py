@@ -175,10 +175,10 @@ def list_projects(include_deleted: bool = False) -> dict:
 
 
 @mcp.tool()
-def list_labels() -> dict:
-    """列出当前共享标签和候选值。历史日志仍可按已删除的值查询。"""
+def list_labels(project: str = "", environment: str = "", base: str = "") -> dict:
+    """按项目、环境、基地依次缩小候选范围。未指定的上级不限。检索时用 tags 中的 环境=值、基地=值 和 shop。"""
     with s.database() as db:
-        return labels.catalog(db)
+        return labels.catalog(db, projects.resolve(db, project), environment, base)
 
 
 @mcp.tool()
@@ -369,27 +369,53 @@ def restore_project(item: ProjectRef):
 
 
 @app.get("/api/labels")
-def label_options():
-    return list_labels()
+def label_options(project: str = "", environment: str = "", base: str = ""):
+    return list_labels(project, environment, base)
+
+
+@app.get("/api/label-catalog")
+def label_catalog(project: str = ""):
+    """Fetch one snapshot for all file editors in a batch."""
+    with s.database() as db:
+        db.execute("BEGIN")
+        key = projects.resolve(db, project)
+        return {"groups": labels.groups(db), "paths": labels.paths(db, key)}
 
 
 class LabelEdit(BaseModel):
     name: str
     value: str | None = None
+    project: str = ""
+    environment: str = ""
+    base: str = ""
+
+
+def edit_label(item, *, remove):
+    with s.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        project = (
+            projects.resolve(db, item.project, active=True) if item.project else ""
+        )
+        labels.edit(
+            db,
+            item.name,
+            item.value,
+            remove=remove,
+            project=project,
+            environment=item.environment,
+            base=item.base,
+        )
+        return labels.catalog(db, project, item.environment, item.base)
 
 
 @app.post("/api/labels")
 def add_label(item: LabelEdit):
-    with s.database() as db:
-        labels.edit(db, item.name, item.value, remove=False)
-        return labels.catalog(db)
+    return edit_label(item, remove=False)
 
 
 @app.delete("/api/labels")
 def remove_label(item: LabelEdit):
-    with s.database() as db:
-        labels.edit(db, item.name, item.value, remove=True)
-        return labels.catalog(db)
+    return edit_label(item, remove=True)
 
 
 @app.post("/api/batches")
@@ -407,7 +433,7 @@ def history(before: str = "", limit: int = 50):
 def batch(bid: str):
     with s.database() as db:
         row = db.execute(
-            """SELECT b.id, b.created, COALESCE(p.name, b.project) project
+            """SELECT b.id, b.created, b.project project_key, COALESCE(p.name, b.project) project
                FROM batches b LEFT JOIN projects p ON p.project_key=b.project
                WHERE b.id=?""",
             (bid,),
@@ -456,12 +482,11 @@ def confirm(bid: str, items: list[Assignment]):
         project = db.execute(
             "SELECT project FROM batches WHERE id=?", (bid,)
         ).fetchone()
-        projects.resolve(db, project["project"], active=True)
+        key = projects.resolve(db, project["project"], active=True)
         groups = {r[0] for r in db.execute("SELECT name FROM label_groups")}
-        choices = set()
         for item in items:
-            shop, tags, pairs = labels.prepare(item, groups)
-            choices.update(pairs)
+            shop, tags, fields = labels.prepare(item, groups)
+            labels.remember(db, key, fields)
             db.execute(
                 """UPDATE files SET shop=?,tags=?,source_hint=?,status='queued'
                  WHERE id=? AND batch=? AND status='preview'""",
@@ -473,7 +498,6 @@ def confirm(bid: str, items: list[Assignment]):
                     bid,
                 ),
             )
-        labels.remember(db, choices)
     return {"queued": len(items)}
 
 
