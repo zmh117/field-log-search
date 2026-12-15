@@ -18,6 +18,9 @@ from . import projects, settings as s
 
 
 ARCHIVES = (".zip", ".tar", ".tar.gz", ".tgz")
+TIME_IN_PATH = re.compile(
+    r"(?<![0-9])(?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9])?(?![0-9])"
+)
 
 
 class BatchLimit(ValueError):
@@ -27,8 +30,15 @@ class BatchLimit(ValueError):
 def safe_name(name):
     name = name.replace("\\", "/")
     path = PurePosixPath(name)
-    if path.is_absolute() or ".." in path.parts or ":" in name or "\x00" in name:
-        raise ValueError("归档含越界路径")
+    # Ignore colons inside clock times only for validation. Keep the original
+    # timestamp for display and source matching, and reject drive/stream syntax.
+    if (
+        path.is_absolute()
+        or ".." in path.parts
+        or "\x00" in name
+        or (":" in name and ":" in TIME_IN_PATH.sub("", name))
+    ):
+        raise ValueError(f"归档含越界路径或非法文件名 {name[:200]!r}")
     return str(path)
 
 
@@ -41,24 +51,25 @@ def members(name, stream):
             for item in archive.infolist():
                 mode = stat.S_IFMT(item.external_attr >> 16)
                 if mode not in (0, stat.S_IFREG, stat.S_IFDIR):
-                    raise ValueError("归档包含链接或特殊文件")
+                    raise ValueError(f"归档包含链接或特殊文件 {item.filename[:200]!r}")
                 opener = (
                     None
                     if item.is_dir() or mode == stat.S_IFDIR
                     else partial(archive.open, item)
                 )
-                yield safe_name(item.filename), item.file_size, opener
+                # ZipInfo.filename may already have been truncated at a NUL.
+                yield safe_name(item.orig_filename), item.file_size, opener
     else:
         with tarfile.open(fileobj=stream, mode="r|*") as archive:
             for item in archive:
                 if not (item.isfile() or item.isdir()):
-                    raise ValueError("归档包含链接或特殊文件")
+                    raise ValueError(f"归档包含链接或特殊文件 {item.name[:200]!r}")
                 opener = partial(archive.extractfile, item) if item.isfile() else None
                 yield safe_name(item.name), item.size, opener
 
 
 # Bump when the reader's interpretation or path/type checks change.
-RULES = 1
+RULES = 2
 ARCHIVE_ERRORS = (
     ValueError,
     OSError,

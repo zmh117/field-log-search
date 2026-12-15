@@ -1,3 +1,4 @@
+import gzip
 import hashlib
 import io
 import json
@@ -78,7 +79,7 @@ class NestedArchives(unittest.TestCase):
             calls.assert_not_called()
             self.preview("a.zip", data, "另一个项目")
             self.assertEqual(calls.call_count, 1)
-            with patch.object(archive, "RULES", 2):
+            with patch.object(archive, "RULES", archive.RULES + 1):
                 self.preview("a.zip", data)
             self.assertEqual(calls.call_count, 2)
             self.assertEqual(self.preview("a.tar", data)["a.tar"]["status"], "rejected")
@@ -278,6 +279,53 @@ class NestedArchives(unittest.TestCase):
             self.assertEqual(
                 [ledger.read_raw(v)["text"] for (v,) in versions], ["first\n", "next\n"]
             )
+
+    def test_timestamp_in_log_paths_and_inner_archive_names(self):
+        path = "logs/inst_cfg_out-1__2026-11-08_00:00:00.log"
+        inner = "12:34:56/现场_23:59:59.tar.gz"
+        body = tar_bytes({path: b"first\n", "logs/run.log": b"next\n"})
+        outer = zip_bytes({inner: body})
+        expected = [inner + "/" + path, inner + "/logs/run.log"]
+        self.assertEqual(list(self.preview("first.zip", outer)), expected)
+        with patch.object(archive, "members", wraps=archive.members) as calls:
+            self.assertEqual(list(self.preview("second.zip", outer)), expected)
+            calls.assert_not_called()
+
+    def test_rotated_gzip_with_clock_time_does_not_reject_tar(self):
+        rotated = "logs/inst_cfg_out-1__2026-11-08_00:00:00.log.gz"
+        data = tar_bytes(
+            {
+                "logs/before.log": b"before",
+                rotated: gzip.compress(b"archived"),
+                "logs/after.log": b"after",
+            }
+        )
+        rows = self.preview("cfg.tar.gz", data)
+        self.assertEqual(list(rows), ["logs/before.log", "logs/after.log"])
+        self.assertTrue(all(r["status"] == "preview" for r in rows.values()))
+
+    def test_reject_unsafe_paths_even_when_archive_contains_times(self):
+        for name in (
+            "../outside.log",
+            r"dir\..\outside.log",
+            "/etc/file.log",
+            r"\\host\share\run.log",
+            r"C:\logs\12:34:56.log",
+            "D:relative.log",
+            "dir/D:/run.log",
+            "dir/ok.log:stream",
+            "dir/12:34:56/../bad.txt",
+            "log\x00bad.log",
+        ):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "越界"):
+                archive.safe_name(name)
+        for pack in (zip_bytes, tar_bytes):
+            body = pack({"logs/run_12:34:56.log": b"ok", "../bad.txt": b"no"})
+            name = "sample.zip" if pack == zip_bytes else "sample.tar.gz"
+            row = self.preview(name, body)[name]
+            self.assertEqual(row["status"], "rejected")
+            self.assertIn("../bad.txt", row["error"])
+        self.assertEqual(list(self.incoming.iterdir()), [])
 
     def test_bad_inner_rolls_back_only_its_own_files(self):
         rows = self.preview(

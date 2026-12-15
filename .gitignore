@@ -5,6 +5,7 @@ __pycache__/
 .env
 *.pyc
 /logs/
+/现场日志/
 .DS_Store
 
 frontend/node_modules/
