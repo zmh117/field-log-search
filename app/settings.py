@@ -81,7 +81,8 @@ def setup():
           CREATE TABLE IF NOT EXISTS files(
             id TEXT PRIMARY KEY, batch TEXT, path TEXT, shop TEXT DEFAULT '', tags TEXT DEFAULT '[]',
             source_hint TEXT DEFAULT '', status TEXT, error TEXT DEFAULT '', note TEXT DEFAULT '',
-            size INTEGER DEFAULT 0, version TEXT, kind TEXT DEFAULT '', created REAL);
+            size INTEGER DEFAULT 0, version TEXT, kind TEXT DEFAULT '', created REAL,
+            instance TEXT NOT NULL DEFAULT '');
           CREATE INDEX IF NOT EXISTS files_batch ON files(batch);
           CREATE INDEX IF NOT EXISTS files_status ON files(status);
           CREATE INDEX IF NOT EXISTS files_version ON files(version);
@@ -108,6 +109,10 @@ def setup():
             published INTEGER, preparing INTEGER);
           INSERT OR IGNORE INTO publication VALUES(1,0,0,0);
         """)
+        if not any(
+            r["name"] == "instance" for r in db.execute("PRAGMA table_info(files)")
+        ):
+            db.execute("ALTER TABLE files ADD COLUMN instance TEXT NOT NULL DEFAULT ''")
         config = projects()
         labels.setup(db, config)
         db.execute("""CREATE TABLE IF NOT EXISTS projects(

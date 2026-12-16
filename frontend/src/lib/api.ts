@@ -15,6 +15,7 @@ export type Summary = Batch & {
 export type LogFile = {
   id: string;
   path: string;
+  instance: string;
   size: number;
   shop: string;
   tags: string[];

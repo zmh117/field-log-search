@@ -308,6 +308,41 @@ class NestedArchives(unittest.TestCase):
         self.assertEqual(list(rows), ["logs/before.log", "logs/after.log"])
         self.assertTrue(all(r["status"] == "preview" for r in rows.values()))
 
+    def test_identical_log_paths_stay_with_their_own_upload_and_inner_pack(self):
+        def pack(node):
+            return tar_bytes(
+                {
+                    "logs/inst_run_out-1.log": b"output",
+                    "logs/inst_run_out-1__2026-12-01_00:00:00.log.gz": gzip.compress(
+                        b"skip"
+                    ),
+                    f"logs/c_run_A@{node}_0.log": b"main",
+                }
+            )
+
+        a, b = pack("node-a"), pack("node-b")
+        files = [
+            ("first.tar.gz", a),
+            ("second.tar.gz", b),
+            ("nested.zip", zip_bytes({"a.tgz": a, "b.tgz": b})),
+        ]
+        for _ in range(2):
+            bid = archive.preview(
+                [
+                    SimpleNamespace(filename=n, file=io.BytesIO(data))
+                    for n, data in files
+                ],
+                next(iter(s.projects())),
+            )
+            with s.database() as db:
+                rows = db.execute(
+                    "SELECT instance FROM files WHERE batch=? ORDER BY rowid", (bid,)
+                ).fetchall()
+            self.assertEqual(
+                [r[0] for r in rows],
+                ["node-a"] * 2 + ["node-b"] * 2 + ["node-a"] * 2 + ["node-b"] * 2,
+            )
+
     def test_reject_unsafe_paths_even_when_archive_contains_times(self):
         for name in (
             "../outside.log",

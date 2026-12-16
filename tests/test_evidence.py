@@ -152,6 +152,51 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual(row["kind"], kind)
             self.assertEqual(ledger.read_raw(row["version"])["text"], "plain\n")
 
+    def test_site_log_names_share_instance_across_deliveries(self):
+        names = {
+            "inst_run_out-1.log": "run",
+            "inst_run_error-1.log": "run",
+            "api_log.log": "api_log",
+            "api_log_20261205_14-08-32.log": "api_log",
+            "query_task_253_2026-12-02_15-35-23@run-pod_0.log": "query_task",
+            "CTextTaskTest_253_2026-12-02_15-59-34@run-pod_0.log": "CTextTaskTest",
+            "CRecordAudit_254_2026-11-20_09-36-24@run-pod_0.log": "CRecordAudit",
+            "c_run_A@run-pod_0.log": "run",
+        }
+        entries = [("logs/" + n, b"message\n") for n in names]
+        first = self.imported(self.package(entries))
+        self.assertEqual(len({r["version"] for r in first}), len(names))
+        self.assertTrue(all(not r["note"] for r in first))
+        self.assertEqual(
+            {Path(d["file"]).name: d["process"] for d in self.docs.values()}, names
+        )
+        self.assertEqual({d["instance"] for d in self.docs.values()}, {"run-pod"})
+        with patch.object(archive, "members", side_effect=AssertionError("重复解包")):
+            second = self.imported(self.package(entries, name="renamed.zip"))
+        self.assertTrue(all(r["kind"] == "重复" for r in second))
+        self.assertEqual([r["version"] for r in first], [r["version"] for r in second])
+        changed = [(n.replace("run-pod", "run-other"), b) for n, b in entries]
+        self.assertTrue(
+            all(r["kind"] == "新增" for r in self.imported(self.package(changed)))
+        )
+
+    def test_instance_inference_is_conservative(self):
+        entries = [
+            ("logs/c_run_A@node-a_0.log", b"a"),
+            ("logs/c_run_A@node-b_0.log", b"b"),
+            ("logs/inst_run_out-1.log", b"mixed"),
+            ("logs/api_log.log", b"mixed"),
+            ("other/inst_run_out-1.log", b"separate"),
+            ("one/c_run_A@node-c_0.log", b"c"),
+            ("one/app.log", b"generic"),
+            ("one/inst_cfg_error-1.log", b"unrelated"),
+        ]
+        for _ in range(2):
+            for row in self.imported(self.package(entries)):
+                if "@" not in row["path"]:
+                    self.assertEqual(row["kind"], "新增")
+                    self.assertIn("未识别实例", row["note"])
+
     def test_replay_never_accepts_missing_corrupt_or_mismatched_input(self):
         entries = [("app.log", b"plain\n")]
         self.package(entries, shop=None)

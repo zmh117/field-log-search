@@ -341,9 +341,11 @@ export function BatchPage({ id, initial }: { id: string; initial: Fields }) {
                   {f.kind || state[f.status]}
                 </Badge>
               </div>
-              {(f.shop || f.tags.length > 0) && (
+              {(f.instance || f.shop || f.tags.length > 0) && (
                 <p className="mt-2 break-all text-muted-foreground">
-                  {[f.shop, ...f.tags].filter(Boolean).join(" · ")}
+                  {[f.instance && `实例 ${f.instance}`, f.shop, ...f.tags]
+                    .filter(Boolean)
+                    .join(" · ")}
                 </p>
               )}
               {(f.error || f.note) && (

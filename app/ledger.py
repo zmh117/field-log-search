@@ -7,13 +7,12 @@ from bisect import bisect_left, bisect_right
 from itertools import groupby
 from pathlib import Path
 
-from . import archive, index, mes, projects
+from . import archive, index, log_names, mes, projects
 from . import settings as s
 
 HEAD = re.compile(
     rb"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?) tid=(-?\d+)\] \[([A-Z]+)\]"
 )
-NAME = re.compile(r"^c_([^_]+)_.+@(.+)_(\d+)\.log$", re.I)
 SRC = re.compile(r"([\w./\\-]+\.(?:cpp|cc|h|hpp|java|vue|js|py)):(\d+)\s*$")
 
 
@@ -32,10 +31,12 @@ def decode(data):
 
 def source_fields(row):
     name = Path(row["path"]).name
-    match = NAME.match(name)
-    process, instance = match.group(1, 2) if match else ("未知", "未知")
-    key = row["source_hint"] or (name if match else row["batch"] + "/" + row["path"])
-    return digest(row["project"], row["shop"], key, instance, name), process, instance
+    process, instance = log_names.identify(name)
+    if not instance and process and "instance" in row.keys():
+        instance = row["instance"]
+    key = row["source_hint"] or (name if instance else row["batch"] + "/" + row["path"])
+    origin = digest(row["project"], row["shop"], key, instance or "未知", name)
+    return origin, process or "未知", instance
 
 
 def records(f):
@@ -219,8 +220,8 @@ def ingest(db, row, path, at, seq=1):
     kind = "追加" if parent else ("新分卷" if previous else "新增")
     if previous and not parent:
         note = "同名内容已变化，分开保留；局部重叠待核对。"
-    if not NAME.match(Path(row["path"]).name) and not row["source_hint"]:
-        note += " 未识别实例，使用本批文件路径。"
+    if not instance and not row["source_hint"]:
+        note += " 未识别实例，已按本批文件路径导入。跨批去重时请填写相同的来源标识。"
     expiry = s.deadline(at)
     start_line = 1
     if parent:
@@ -319,7 +320,7 @@ def ingest(db, row, path, at, seq=1):
                             if stop == end
                             else firstline + fragment[:-1].count(b"\n"),
                             "process": process,
-                            "instance": instance,
+                            "instance": instance or "未知",
                             "encoding": charset,
                             "event_time": stamp,
                             "tid": head[2].decode() if head else "",

@@ -14,7 +14,7 @@ from pathlib import PurePosixPath
 
 from pydantic import BaseModel, ByteSize, NonNegativeInt, PositiveInt
 
-from . import projects, settings as s
+from . import log_names, projects, settings as s
 
 
 ARCHIVES = (".zip", ".tar", ".tar.gz", ".tgz")
@@ -94,6 +94,7 @@ class Entry:
     digest: str = ""
     error: str = ""
     id: str = field(default_factory=s.uid)
+    instance: str = ""
 
 
 class Manifest(BaseModel):
@@ -322,12 +323,15 @@ def preview(files, project):
                 if received > s.MAX_UPLOAD:
                     limit = ByteSize(s.MAX_UPLOAD).human_readable(separator=" ")
                     raise ValueError(f"上传大小超过批次限制（{limit}），请分批上传")
+                start = len(scan.rows)
                 scan.collect(name, partial(nullcontext, stream), 1, upload_size)
+                log_names.assign_instances(scan.rows[start:])
             db.execute("BEGIN IMMEDIATE")
             projects.resolve(db, project, active=True)
             db.execute("INSERT INTO batches VALUES(?,?,?)", (batch, project, created))
             db.executemany(
-                "INSERT INTO files(id,batch,path,status,error,size,created) VALUES(?,?,?,?,?,?,?)",
+                """INSERT INTO files(id,batch,path,status,error,size,created,instance)
+                   VALUES(?,?,?,?,?,?,?,?)""",
                 (
                     (
                         r.id,
@@ -337,6 +341,7 @@ def preview(files, project):
                         r.error,
                         r.size,
                         created,
+                        r.instance,
                     )
                     for r in scan.rows
                 ),

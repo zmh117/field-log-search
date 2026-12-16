@@ -59,6 +59,23 @@ class IndexIntegration(unittest.TestCase):
                 db.execute("SELECT * FROM files WHERE batch=?", (bid,)).fetchone()
             )
 
+    def test_search_by_site_task_and_inferred_stream_instance(self):
+        content = io.BytesIO()
+        with zipfile.ZipFile(content, "w") as pack:
+            pack.writestr(
+                "logs/query_task_253_2026-12-02_15-35-23@run-test_0.log", b"task\n"
+            )
+            pack.writestr("logs/inst_run_out-1.log", b"output\n")
+        for _ in range(2):
+            bid = self.stage(content.getvalue(), name="sample.zip")
+            self.assertTrue(ledger.work_one())
+            self.assertTrue(ledger.work_one())
+            hits = index.search(filters={"batches": bid, "instance": "run-test"})[
+                "hits"
+            ]
+            self.assertCountEqual([h["process"] for h in hits], ["query_task", "run"])
+        self.assertEqual(index.search(filters={"instance": "run-test"})["total"], 2)
+
     def test_project_rename_and_deletion_preserve_origin_and_search(self):
         old = self.project
         first = self.stage(b"project evidence\n", tags=["环境=原始"])
