@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import PurePosixPath
 
-from pydantic import BaseModel, NonNegativeInt, PositiveInt
+from pydantic import BaseModel, ByteSize, NonNegativeInt, PositiveInt
 
 from . import projects, settings as s
 
@@ -25,6 +25,12 @@ TIME_IN_PATH = re.compile(
 
 class BatchLimit(ValueError):
     """A shared batch budget has been exhausted, including all nested archives."""
+
+
+def check_expansion(size):
+    if size > s.MAX_EXPANDED:
+        limit = ByteSize(s.MAX_EXPANDED).human_readable(separator=" ")
+        raise BatchLimit(f"归档累计展开大小超过批次限制（{limit}），请拆包后分批上传")
 
 
 def safe_name(name):
@@ -166,8 +172,7 @@ class Scan:
         self.declared += size
         if self.entries > s.MAX_FILES:
             raise BatchLimit("批次包含过多条目")
-        if self.declared > s.MAX_BATCH:
-            raise BatchLimit("归档累计展开大小超过批次限制")
+        check_expansion(self.declared)
         if size < 0 or size > s.MAX_FILE:
             raise ValueError("归档内文件大小超过限制")
 
@@ -177,8 +182,7 @@ class Scan:
         while block := source.read(262144):
             size += len(block)
             self.expanded += len(block)
-            if self.expanded > s.MAX_BATCH:
-                raise BatchLimit("归档累计展开大小超过批次限制")
+            check_expansion(self.expanded)
             if size > s.MAX_FILE:
                 raise ValueError("文件展开大小超过限制")
             h.update(block)
@@ -211,8 +215,8 @@ class Scan:
             or depth + m.levels - 1 > s.MAX_ARCHIVE_DEPTH
             or m.largest > s.MAX_FILE
             or self.entries + m.entries > s.MAX_FILES
-            or self.declared + m.declared > s.MAX_BATCH
-            or self.expanded + m.expanded > s.MAX_BATCH
+            or self.declared + m.declared > s.MAX_EXPANDED
+            or self.expanded + m.expanded > s.MAX_EXPANDED
         ):
             return None
         pack_id = s.uid()
@@ -315,8 +319,9 @@ def preview(files, project):
                 upload_size = stream.seek(0, 2)
                 received += upload_size
                 stream.seek(0)
-                if received > s.MAX_BATCH:
-                    raise ValueError("上传大小超过限制")
+                if received > s.MAX_UPLOAD:
+                    limit = ByteSize(s.MAX_UPLOAD).human_readable(separator=" ")
+                    raise ValueError(f"上传大小超过批次限制（{limit}），请分批上传")
                 scan.collect(name, partial(nullcontext, stream), 1, upload_size)
             db.execute("BEGIN IMMEDIATE")
             projects.resolve(db, project, active=True)
@@ -358,7 +363,10 @@ def materialize(rows, wanted):
     try:
         with source.open("rb") as stream:
             size = stream.seek(0, 2)
-            if size > s.MAX_BATCH or (pack["depth"] > 1 and size > s.MAX_FILE):
+            if pack["depth"] > 1:
+                # The parent charged this inner pack as an expanded member.
+                scan.reserve(size)
+            elif size > s.MAX_UPLOAD:
                 raise ValueError("暂存包超过当前大小限制")
             if pack["depth"] > s.MAX_ARCHIVE_DEPTH:
                 raise ValueError("暂存包超过当前嵌套深度")

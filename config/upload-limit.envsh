@@ -1,0 +1,6 @@
+#!/bin/sh
+# Nginx counts the entire multipart body. The app limits file bytes separately.
+case "$MAX_BATCH_BYTES" in
+  ''|0*|*[!0-9]*) echo "MAX_BATCH_BYTES must be a positive integer" >&2; exit 1 ;;
+esac
+export MAX_REQUEST_BYTES=$((MAX_BATCH_BYTES + 1048576))

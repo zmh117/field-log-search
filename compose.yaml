@@ -44,6 +44,8 @@ services:
       SEARCH_URL: http://search:9200
       FIELD_DATA: /data
       RETENTION_DAYS: ${RETENTION_DAYS:-90}
+      MAX_BATCH_BYTES: &max_batch_bytes ${MAX_BATCH_BYTES:-2147483648}
+      MAX_EXPANDED_BYTES: ${MAX_EXPANDED_BYTES:-21474836480}
       MAX_ARCHIVE_DEPTH: ${MAX_ARCHIVE_DEPTH:-5}
       DASH_URL: http://dashboards:5601/dashboards
     volumes:
@@ -82,13 +84,18 @@ services:
     restart: unless-stopped
   web:
     image: nginx:1.28-alpine
+    environment:
+      MAX_BATCH_BYTES: *max_batch_bytes
+      NGINX_ENVSUBST_FILTER: "^MAX_REQUEST_BYTES$$"
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/api/health"]
       interval: 10s
       timeout: 5s
       retries: 20
     ports: ["${FIELD_BIND:-127.0.0.1}:${FIELD_PORT:-18760}:80"]
-    volumes: [./config/web.conf:/etc/nginx/conf.d/default.conf:ro]
+    volumes:
+      - ./config/upload-limit.envsh:/docker-entrypoint.d/19-upload-limit.envsh:ro
+      - ./config/web.conf:/etc/nginx/templates/default.conf.template:ro
     networks: [default, agent]
     depends_on: [app, dashboards, official]
     restart: unless-stopped

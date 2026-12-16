@@ -218,18 +218,31 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaises(LookupError):
             ledger.read_raw(second, at=day3)
 
-    def test_retention_setting_default_override_and_validation(self):
+    def test_import_settings_default_override_and_validation(self):
         env = s.DATA / ".env"
         with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(s.RetentionSettings(_env_file=env).RETENTION_DAYS, 90)
-            env.write_text("FIELD_BIND=127.0.0.1\nRETENTION_DAYS=30\n")
-            self.assertEqual(s.RetentionSettings(_env_file=env).RETENTION_DAYS, 30)
+            defaults = s.ImportSettings(_env_file=env)
+            self.assertEqual(defaults.RETENTION_DAYS, 90)
+            self.assertEqual(defaults.MAX_BATCH_BYTES, 2 * 1024**3)
+            self.assertEqual(defaults.MAX_EXPANDED_BYTES, 20 * 1024**3)
+            env.write_text(
+                "FIELD_BIND=127.0.0.1\nRETENTION_DAYS=30\nMAX_EXPANDED_BYTES=4096\n"
+            )
+            custom = s.ImportSettings(_env_file=env)
+            self.assertEqual(custom.RETENTION_DAYS, 30)
+            self.assertEqual(custom.MAX_BATCH_BYTES, defaults.MAX_BATCH_BYTES)
+            self.assertEqual(custom.MAX_EXPANDED_BYTES, 4096)
             with patch.dict(os.environ, RETENTION_DAYS="7"):
-                self.assertEqual(s.RetentionSettings(_env_file=env).RETENTION_DAYS, 7)
-            for invalid in ("0", "-1", "1.5", "abc"):
-                env.write_text("RETENTION_DAYS=" + invalid)
-                with self.assertRaisesRegex(ValidationError, "RETENTION_DAYS"):
-                    s.RetentionSettings(_env_file=env)
+                self.assertEqual(s.ImportSettings(_env_file=env).RETENTION_DAYS, 7)
+            env.write_text("MAX_BATCH_BYTES=1024\n")
+            custom = s.ImportSettings(_env_file=env)
+            self.assertEqual(custom.MAX_BATCH_BYTES, 1024)
+            self.assertEqual(custom.MAX_EXPANDED_BYTES, defaults.MAX_EXPANDED_BYTES)
+            for key in ("RETENTION_DAYS", "MAX_BATCH_BYTES", "MAX_EXPANDED_BYTES"):
+                for invalid in ("0", "-1", "1.5", "abc"):
+                    env.write_text(f"{key}={invalid}")
+                    with self.assertRaisesRegex(ValidationError, key):
+                        s.ImportSettings(_env_file=env)
 
     def test_shorter_retention_preserves_old_prefix_only(self):
         first = b"[2026-09-01 01:00:00 tid=1] [INFO] original\n"

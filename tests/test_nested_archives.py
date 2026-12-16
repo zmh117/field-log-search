@@ -244,12 +244,15 @@ class NestedArchives(unittest.TestCase):
             z.writestr("run.log", b"first\n")
             with self.assertWarns(UserWarning):
                 z.writestr("run.log", b"next\n")
-        inner = tar_bytes({"logs.zip": buf.getvalue()})
-        self.preview("old.tgz", inner)
-        outer = zip_bytes({"new/run.tar.gz": inner})
-        bid = self.preview("today.zip", outer)["new/run.tar.gz/logs.zip/run.log"][
-            "batch"
-        ]
+        inner = tar_bytes({"logs.zip": buf.getvalue()}, mode="w")
+        self.preview("old.tar", inner)
+        outer = zip_bytes({"new/run.tar": inner})
+        # Only the compressed outer ZIP crosses the upload boundary.
+        self.assertLess(len(outer), len(inner))
+        with patch.object(s, "MAX_UPLOAD", len(outer)):
+            bid = self.preview("today.zip", outer)["new/run.tar/logs.zip/run.log"][
+                "batch"
+            ]
         with s.database() as db:
             db.execute(
                 "UPDATE files SET shop='甲',status='queued' WHERE batch=?", (bid,)
@@ -262,6 +265,7 @@ class NestedArchives(unittest.TestCase):
         self.assertEqual([depth for _, depth in ids], [2, 2])
         self.assertNotEqual(ids[0][0], ids[1][0])
         with (
+            patch.object(s, "MAX_UPLOAD", len(outer)),
             patch.object(index, "request"),
             patch.object(index, "bulk", side_effect=list),
             patch.object(archive, "members", wraps=archive.members) as calls,
@@ -270,7 +274,7 @@ class NestedArchives(unittest.TestCase):
             self.assertTrue(ledger.work_one())
         self.assertEqual(
             [c.args[0] for c in calls.call_args_list],
-            ["new/run.tar.gz", "new/run.tar.gz/logs.zip"],
+            ["new/run.tar", "new/run.tar/logs.zip"],
         )
         with s.database() as db:
             versions = db.execute(
@@ -360,10 +364,43 @@ class NestedArchives(unittest.TestCase):
         self.assertEqual(rows["进程.zip/目录/run.log"]["status"], "preview")
         self.assertIn("超过 2 层", rows["进程.zip/过深.zip"]["error"])
 
+    def test_upload_and_expansion_have_independent_batch_limits(self):
+        data = b"x" * 4096
+        pack = tar_bytes({"run.log": data, "other.txt": b"!"})
+        total = len(data) + 1
+        self.assertLess(len(pack), len(data))
+        with patch.multiple(s, MAX_UPLOAD=len(pack), MAX_EXPANDED=total):
+            first = self.preview("first.tgz", pack)["run.log"]
+            self.assertEqual((self.incoming / first["id"]).read_bytes(), data)
+            with patch.object(archive, "members", wraps=archive.members) as calls:
+                cached = self.preview("repeat.tgz", pack)["run.log"]
+                calls.assert_not_called()
+            self.assertEqual(cached["status"], "preview")
+            before = set(self.incoming.iterdir())
+            uploads = [
+                SimpleNamespace(filename=name, file=io.BytesIO(pack))
+                for name in ("first.tgz", "second.tgz")
+            ]
+            with self.assertRaisesRegex(ValueError, "上传大小"):
+                archive.preview(uploads, next(iter(s.projects())))
+            self.assertEqual(set(self.incoming.iterdir()), before)
+            with patch.object(s, "MAX_EXPANDED", total - 1):
+                rejected = self.preview("repeat.tgz", pack)["repeat.tgz"]
+                self.assertEqual(rejected["status"], "rejected")
+                self.assertIn("4.0 KiB", rejected["error"])
+                self.assertEqual(set(self.incoming.iterdir()), before)
+
+    def test_streamed_bytes_cannot_exceed_expansion_limit(self):
+        with patch.object(s, "MAX_EXPANDED", 5):
+            scan = archive.Scan(None, "project")
+            scan.copy(io.BytesIO(b"abc"), None, 3)
+            with self.assertRaisesRegex(archive.BatchLimit, "展开"):
+                scan.copy(io.BytesIO(b"def"), None, 2)
+
     def test_limits_apply_across_inner_archives(self):
         blob = zip_bytes({"run.log": b"x" * 1200})
         outer = zip_bytes({"甲.zip": blob, "乙.zip": blob})
-        for setting, limit in (("MAX_FILES", 3), ("MAX_BATCH", 2400)):
+        for setting, limit in (("MAX_FILES", 3), ("MAX_EXPANDED", 2400)):
             with self.subTest(setting=setting), patch.object(s, setting, limit):
                 rows = self.preview("总包.zip", outer)
                 self.assertEqual(list(rows), ["总包.zip"])
@@ -382,7 +419,7 @@ class NestedArchives(unittest.TestCase):
 
         for limits in (
             dict(MAX_FILES=8),
-            dict(MAX_BATCH=total - 1),
+            dict(MAX_EXPANDED=total - 1),
             dict(MAX_FILE=1499),
             dict(MAX_ARCHIVE_DEPTH=1),
         ):
@@ -397,7 +434,7 @@ class NestedArchives(unittest.TestCase):
                     self.assertEqual(summary(), cold)
         with (
             patch.multiple(
-                s, MAX_BATCH=total, MAX_FILES=9, MAX_ARCHIVE_DEPTH=2, MAX_FILE=1500
+                s, MAX_EXPANDED=total, MAX_FILES=9, MAX_ARCHIVE_DEPTH=2, MAX_FILE=1500
             ),
             patch.object(archive, "members", wraps=archive.members) as calls,
         ):
