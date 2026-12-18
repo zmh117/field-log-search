@@ -20,6 +20,7 @@ import {
 } from "@/components/ui/table";
 import { api, formatTime, message, type Summary } from "@/lib/api";
 import { Busy, CopyId, Warning } from "./shared";
+import { DeleteBatch } from "./delete-batch";
 
 export function Status({ row }: { row: Summary }) {
   const [type, text] = row.pending
@@ -39,14 +40,17 @@ export function Status({ row }: { row: Summary }) {
 export function HistoryList({
   recent = false,
   projectNames,
+  refreshStorage,
 }: {
   recent?: boolean;
   projectNames?: Map<string, string>;
+  refreshStorage: () => void;
 }) {
   const [rows, setRows] = useState<Summary[]>([]);
   const [more, setMore] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(true);
+  const [deleted, setDeleted] = useState("");
   const load = useCallback(
     async (before = "") => {
       setBusy(true);
@@ -91,6 +95,14 @@ export function HistoryList({
         <div className="px-6">
           <Warning text={error} />
         </div>
+      )}
+      {deleted && (
+        <p
+          role="status"
+          className="bg-emerald-50 px-6 py-3 text-sm text-emerald-800"
+        >
+          已删除批次 {deleted.slice(0, 12)} 及其独占的日志和索引。
+        </p>
       )}
       {!rows.length ? (
         busy ? (
@@ -139,13 +151,32 @@ export function HistoryList({
                   <Status row={r} />
                 </TableCell>
                 <TableCell>
-                  <a
-                    href={"?page=detail&batch=" + r.id}
-                    className="detail-link"
-                  >
-                    查看详情
-                    <ChevronRight />
-                  </a>
+                  <div className="flex items-center justify-end gap-2 max-sm:gap-0">
+                    <a
+                      href={"?page=detail&batch=" + r.id}
+                      className="detail-link"
+                    >
+                      查看详情
+                      <ChevronRight />
+                    </a>
+                    <DeleteBatch
+                      compact
+                      batch={{
+                        ...r,
+                        project: projectNames?.get(r.project_key) ?? r.project,
+                      }}
+                      count={r.files}
+                      disabled={busy || r.done + r.pending + r.failed < r.files}
+                      onDeleted={() => {
+                        setDeleted(r.id);
+                        setRows((prev) =>
+                          prev.filter((row) => row.id !== r.id),
+                        );
+                        if (recent || rows.length === 1) void load();
+                        refreshStorage();
+                      }}
+                    />
+                  </div>
                 </TableCell>
               </TableRow>
             ))}

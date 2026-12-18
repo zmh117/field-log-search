@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from pydantic import PositiveInt
+from pydantic import PositiveInt, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from . import labels
@@ -25,6 +25,16 @@ class ImportSettings(BaseSettings):
     MAX_FILE_BYTES: PositiveInt = 256 * 1024**2
     MAX_BATCH_FILES: PositiveInt = 2000
     MAX_ARCHIVE_DEPTH: PositiveInt = 5
+    DISK_WARN_PERCENT: PositiveInt = 85
+    DISK_STOP_PERCENT: PositiveInt = 90
+
+    @model_validator(mode="after")
+    def check_disk_limits(self):
+        if not self.DISK_WARN_PERCENT < self.DISK_STOP_PERCENT < 100:
+            raise ValueError(
+                "磁盘阈值须满足 0 < DISK_WARN_PERCENT < DISK_STOP_PERCENT < 100"
+            )
+        return self
 
 
 DATA = Path(os.getenv("FIELD_DATA", ROOT / ".data"))
@@ -38,6 +48,8 @@ MAX_EXPANDED = _limits.MAX_EXPANDED_BYTES
 MAX_FILE = _limits.MAX_FILE_BYTES
 MAX_FILES = _limits.MAX_BATCH_FILES
 MAX_ARCHIVE_DEPTH = _limits.MAX_ARCHIVE_DEPTH
+DISK_WARN = _limits.DISK_WARN_PERCENT
+DISK_STOP = _limits.DISK_STOP_PERCENT
 
 
 def projects():
@@ -78,6 +90,10 @@ def setup():
         db.executescript("""
           CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, project TEXT, created REAL);
           CREATE INDEX IF NOT EXISTS batches_time ON batches(created, id);
+          CREATE TABLE IF NOT EXISTS batch_deletions(
+            batch TEXT PRIMARY KEY REFERENCES batches(id) ON DELETE CASCADE);
+          CREATE TABLE IF NOT EXISTS index_reclaim(
+            id INTEGER PRIMARY KEY CHECK(id=1), needs_space INTEGER NOT NULL DEFAULT 0);
           CREATE TABLE IF NOT EXISTS files(
             id TEXT PRIMARY KEY, batch TEXT, path TEXT, shop TEXT DEFAULT '', tags TEXT DEFAULT '[]',
             source_hint TEXT DEFAULT '', status TEXT, error TEXT DEFAULT '', note TEXT DEFAULT '',

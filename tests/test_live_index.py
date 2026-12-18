@@ -3,7 +3,9 @@
 import io
 import json
 import os
+import random
 import tempfile
+import time
 import unittest
 import subprocess
 import sys
@@ -16,7 +18,7 @@ from unittest.mock import patch
 
 import httpx
 
-from app import archive, index, ledger, projects, settings as s
+from app import archive, deletion, index, ledger, projects, settings as s
 
 
 @unittest.skipUnless(
@@ -58,6 +60,144 @@ class IndexIntegration(unittest.TestCase):
             return dict(
                 db.execute("SELECT * FROM files WHERE batch=?", (bid,)).fetchone()
             )
+
+    def test_delete_batch_preserves_other_deliveries_and_allows_fresh_import(self):
+        from fastapi.testclient import TestClient
+        from app.main import app
+
+        client = TestClient(app)
+        self.addCleanup(client.close)
+        data = b"shared log\n"
+        original = self.stage(
+            data, tags=["first", "both"], name="old/c_run_TEST@instance-A_0.log"
+        )
+        repeat = self.stage(data, tags=["second", "both"])
+        independent = self.stage(b"independent\n", shop="other")
+        for _ in range(3):
+            self.assertTrue(ledger.work_one())
+        version = self.status(original)["version"]
+        piece = s.DATA / "pieces" / version
+        client.delete("/api/batches/" + original).raise_for_status()
+        deletion.resume()
+        self.assertFalse(ledger.list_batches(tags="first")["batches"])
+        self.assertEqual(index.search(filters={"batches": original})["total"], 0)
+        self.assertEqual(index.search(filters={"tags": "first"})["total"], 0)
+        (hit,) = index.search(filters={"tags": "both"})["hits"]
+        self.assertEqual((hit["batch_id"], hit["tags"]), (repeat, ["second", "both"]))
+        self.assertEqual(hit["file"], self.status(repeat)["path"])
+        self.assertEqual(ledger.read_raw(version)["text"], data.decode())
+        client.delete("/api/batches/" + repeat).raise_for_status()
+        deletion.resume()
+        self.assertFalse(piece.exists())
+        with self.assertRaises(ValueError):
+            ledger.read_raw(version)
+        (kept,) = index.search()["hits"]
+        self.assertEqual(kept["batch_id"], independent)
+        fresh = self.stage(data)
+        self.assertTrue(ledger.work_one())
+        self.assertEqual(self.status(fresh)["kind"], "新增")
+        self.assertEqual(index.search(["shared"])["total"], 1)
+
+    def test_bulk_cleanup_coalesces_shared_batches_and_reuses_empty_index(self):
+        from fastapi.testclient import TestClient
+        from app.main import app
+
+        client = TestClient(app)
+        self.addCleanup(client.close)
+        ids = [self.stage(b"same log\n") for _ in range(2)]
+        kept = self.stage(b"keep\n", shop="another")
+        for _ in range(3):
+            self.assertTrue(ledger.work_one())
+        with patch.object(index, "request", side_effect=AssertionError("request must only queue")):
+            self.assertEqual(client.post("/api/cleanup", json={"ids": ids}).status_code, 202)
+            self.assertCountEqual(client.get("/api/cleanup").json()["batches"], ids)
+        s.setup()
+        with patch.object(deletion, "restore_shared", side_effect=AssertionError("redundant rewrite")):
+            deletion.resume()
+        self.assertEqual(index.search()["total"], 1)
+        self.assertEqual(index.search()["hits"][0]["batch_id"], kept)
+        self.assertFalse(client.get("/api/cleanup").json()["batches"])
+        client.delete("/api/batches/" + kept).raise_for_status()
+        with patch.object(index, "request", wraps=index.request) as requests:
+            deletion.resume()
+        self.assertFalse(any("_delete_by_query" in c.args[1] for c in requests.call_args_list))
+        self.assertEqual(index.search()["total"], 0)
+        self.assertFalse(list((s.DATA / "pieces").iterdir()))
+        self.stage(b"new log\n")
+        self.assertTrue(ledger.work_one())
+        self.assertEqual(index.search(["new log"])["total"], 1)
+
+    def test_delete_append_recovers_previous_record_after_interruption(self):
+        from app import deletion
+
+        initial = b"[2026-12-01 08:10:10 tid=1] [INFO] initial\n"
+        extended = initial + b"extra line\n[2026-12-01 08:10:11 tid=1] [INFO] second\n"
+        first = self.stage(initial)
+        added = self.stage(extended, tags=["append"])
+        copy = self.stage(initial, tags=["copy"])
+        for _ in range(3):
+            self.assertTrue(ledger.work_one())
+        version = self.status(first)["version"]
+        suffix = self.status(added)["version"]
+        deletion.delete_batch(first)
+        self.assertEqual(index.search(["extra line"])["total"], 1)
+        self.assertEqual(ledger.read_raw(suffix)["text"], extended.decode())
+        with patch.object(deletion, "restore_shared", side_effect=RuntimeError("中断")):
+            with self.assertRaisesRegex(RuntimeError, "中断"):
+                deletion.delete_batch(added)
+        s.setup()
+        deletion.resume()
+        self.assertEqual(index.search(["extra line"])["total"], 0)
+        (hit,) = index.search()["hits"]
+        self.assertEqual((hit["batch_id"], hit["version"]), (copy, version))
+        self.assertEqual(ledger.read_raw(version)["text"], initial.decode())
+        self.assertFalse((s.DATA / "pieces" / suffix).exists())
+        again = self.stage(extended)
+        self.assertTrue(ledger.work_one())
+        self.assertEqual(self.status(again)["kind"], "追加")
+        self.assertEqual(index.search()["total"], 2)
+        self.assertEqual(ledger.read_raw(suffix)["text"], extended.decode())
+
+    def test_delete_reclaims_disk_from_partially_deleted_segments(self):
+        from app import deletion, reclaim
+
+        def segment_bytes():
+            info = index.request("GET", f"/{index.INDEX}/_segments")
+            shard = info["indices"][index.INDEX]["shards"]["0"][0]
+            return sum(seg["size_in_bytes"] for seg in shard["segments"].values())
+
+        # Mix two batches in one segment, with the removed batch below 10% of docs.
+        removed = self.stage(random.Random(7).randbytes(32000).hex().encode())
+        kept = self.stage(b"keep this line\n" * 30, shop="another")
+        for _ in range(2):
+            self.assertTrue(ledger.work_one())
+        index.request("POST", f"/{index.INDEX}/_forcemerge?max_num_segments=1")
+        index.request("POST", f"/{index.INDEX}/_refresh")
+        before = segment_bytes()
+        deletion.delete_batch(removed)
+        self.assertEqual(index.search()["total"], 30)
+        self.assertEqual(
+            index.request(
+                "POST",
+                f"/{index.INDEX}/_count",
+                json={"query": {"term": {"batches": removed}}},
+            )["count"],
+            0,
+        )
+        self.assertTrue(reclaim.pending())
+        s.setup()
+        with patch("app.storage.search_disks", return_value=[("检索磁盘", 100, 1)]):
+            reclaim.run()
+        self.assertEqual(reclaim.pending(), "needs_space")
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            reclaim.run()
+            if not reclaim.pending() and segment_bytes() < before:
+                break
+            time.sleep(5)
+        self.assertIsNone(reclaim.pending())
+        self.assertLess(segment_bytes(), before)
+        self.assertEqual(index.search(filters={"batches": kept})["total"], 30)
 
     def test_search_by_site_task_and_inferred_stream_instance(self):
         content = io.BytesIO()

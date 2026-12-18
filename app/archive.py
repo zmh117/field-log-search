@@ -14,7 +14,7 @@ from pathlib import PurePosixPath
 
 from pydantic import BaseModel, ByteSize, NonNegativeInt, PositiveInt
 
-from . import log_names, projects, settings as s
+from . import log_names, projects, settings as s, storage
 
 
 ARCHIVES = (".zip", ".tar", ".tar.gz", ".tgz")
@@ -193,7 +193,8 @@ class Scan:
             raise ValueError("归档成员长度与声明不一致")
         return h.hexdigest()
 
-    def output(self, name):
+    def output(self, name, size):
+        storage.ensure_room(self.incoming, size)
         path = self.incoming / name
         stream = path.open("xb")
         self.staged.append(path)
@@ -221,7 +222,7 @@ class Scan:
         ):
             return None
         pack_id = s.uid()
-        with self.output(pack_id + ".pack") as out:
+        with self.output(pack_id + ".pack", key[2]) as out:
             shutil.copyfileobj(stream, out, 262144)
         self.entries += m.entries
         self.declared += m.declared
@@ -282,7 +283,7 @@ class Scan:
                         self.reserve(size)
                     row = Entry(name, size)
                     save = self.wanted is None or len(self.rows) in self.wanted
-                    with self.output(row.id) if save else nullcontext() as out:
+                    with self.output(row.id, size) if save else nullcontext() as out:
                         row.digest = self.copy(stream, out, size)
                     self.rows.append(row)
                     return None
@@ -295,6 +296,7 @@ class Scan:
                     stream.seek(0)
                     return self.unpack(name, stream, depth, size, digest)
                 # TAR members cannot seek. Nested ZIPs need random access.
+                storage.ensure_room(self.incoming, size)
                 with tempfile.TemporaryFile(dir=self.incoming) as inner:
                     digest = self.copy(stream, inner, size)
                     inner.seek(0)

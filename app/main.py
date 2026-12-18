@@ -9,219 +9,28 @@ from contextlib import asynccontextmanager
 from urllib.parse import quote
 
 import httpx
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.routing import APIRoute
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, Field
 
-from . import archive, index, labels, ledger, projects, settings as s, source
-
-mcp = FastMCP(
-    "现场证据",
-    stateless_http=True,
-    json_response=True,
-    streamable_http_path="/",
-    instructions=(
-        "先用 list_import_batches、list_labels 确认范围，调用 get_log_overview 看时间和错误分布。"
-        "get_log_anomalies 合并重复报错，aggregate_logs 分组统计，search_logs 定位，get_log_timeline 串联进程，"
-        "get_log_context 查看相邻记录，read_log 按版本回读原文。代码查询要求 SVN 修订号。"
-        "检索筛选字段 project/shop/tags/batches/process/instance/file/level/tid/source_path。"
-        "MES 精确筛选和聚合支持 wo_code（工单号）、task_id、sub_type、actual_position、tag_id、station、lock_station、"
-        "var_id、tag_code、rw_error_code、read_error、error_code、err_code、value_state、event、source_line、error_type、log_template。"
-        "筛选值传字符串。只匹配记录内明确出现的字段。任务和控件时间线可带 include_related=true 查看同线程后续事件。"
-        "车间用 shop，批次编号用 batches，process 列表取任一。tags 列表要求同一次文件交付全部匹配。"
-        "如用官方 SearchIndexTool 组合筛选批次与标签，须在同一个 nested 查询下匹配 deliveries.batch 和 deliveries.tags。"
-    ),
+from . import (
+    archive,
+    deletion,
+    index,
+    labels,
+    ledger,
+    projects,
+    reclaim,
+    settings as s,
+    storage,
 )
+from .mcp_service import Filters, http_app, list_labels, list_projects, mcp
+
 log = logging.getLogger("uvicorn.error")
-Filters = dict[str, str | list[str]]
-
-
-@mcp.tool()
-async def search_logs(
-    terms: list[str],
-    filters: Filters | None = None,
-    limit: int = 15,
-    after: list | None = None,
-    since: str | None = None,
-    until: str | None = None,
-) -> dict:
-    """查字面关键词（任一命中），空数组只筛选。shop 传车间名，tags 传字符串或列表，如 ["环境=生产","基地=深圳"]。
-    每条结果展示一份匹配交付的 batch_id 和 tags。next 传给 after 翻页。
-    """
-    return await asyncio.to_thread(
-        index.search, terms, filters, limit, after, since, until
-    )
-
-
-@mcp.tool()
-async def list_import_batches(
-    project: str = "",
-    shop: str = "",
-    tags: list[str] | str | None = None,
-    before: str = "",
-    limit: int = 10,
-) -> dict:
-    """按上传时间倒序列批次、整批进度和每批最多三组匹配的标签样例。筛选项须同一文件满足。
-    next 传给 before。批次历史包含待确认、失败及原文已过期的批次，实时可查数量用 get_log_overview。
-    """
-    return await asyncio.to_thread(
-        ledger.list_batches, project, shop, tags, before, limit
-    )
-
-
-@mcp.tool()
-async def get_log_overview(
-    filters: Filters | None = None,
-    terms: list[str] | None = None,
-    since: str | None = None,
-    until: str | None = None,
-) -> dict:
-    """按 search_logs 条件统计可查记录数、正文时间范围、无时间记录、级别和前十进程。
-    errors 统计 ERROR、FATAL、CRITICAL。时间范围传带时区的 ISO 8601。不会返回日志正文。
-    """
-    return await asyncio.to_thread(index.overview, terms or [], filters, since, until)
-
-
-@mcp.tool()
-async def get_log_anomalies(
-    filters: Filters | None = None,
-    terms: list[str] | None = None,
-    since: str | None = None,
-    until: str | None = None,
-    limit: int = 20,
-    rare_first: bool = False,
-) -> dict:
-    """按打印位置、级别、模板汇总 ERROR/FATAL/CRITICAL，含样例 evidence（版本/行号）、首末时间。
-    同分卷同线程原文行相邻才合为一段。runs 是连续段数，max_run 是最长段记录数。rare_first 优先低频。
-    最多返回 25 组，最多分析 20000 条。truncated 时缩小时间或来源范围。业务返回码另用 aggregate_logs。
-    """
-    return await asyncio.to_thread(
-        index.anomalies, terms or [], filters, since, until, limit, rare_first
-    )
-
-
-@mcp.tool()
-async def aggregate_logs(
-    group_by: str,
-    filters: Filters | None = None,
-    terms: list[str] | None = None,
-    since: str | None = None,
-    until: str | None = None,
-    limit: int = 10,
-) -> dict:
-    """按 search_logs 条件分组，最多 25 组。车间用 shop。支持 project/process/instance/level/tid/file/source_path/batches/tags 或 tag:环境 等标签名。
-    也可按 wo_code（工单号）、task_id、actual_position、sub_type、station、source_line 等字段分组。
-    error_type 和 log_template 限错误级别。返回码按 rw_error_code、error_code、read_error 分组，value_state 区分 empty/missing/present。
-    每组按不同日志记录计数，同一记录可属于多个标签或批次。
-    """
-    return await asyncio.to_thread(
-        index.aggregate, group_by, terms or [], filters, since, until, limit
-    )
-
-
-@mcp.tool()
-async def get_log_context(
-    version: str, line: int, before: int = 3, after: int = 3
-) -> dict:
-    """用搜索返回的 version 和 line 查看同一分卷版本的相邻完整记录位置及短预览。前后各最多 10 条。
-    focus 表示目标记录，truncated 为真时用 read_log 从该条的 line 继续读原文。
-    """
-    return await asyncio.to_thread(ledger.context, version, line, before, after)
-
-
-@mcp.tool()
-async def get_log_timeline(
-    filters: Filters | None = None,
-    terms: list[str] | None = None,
-    since: str | None = None,
-    until: str | None = None,
-    limit: int = 20,
-    after: list | None = None,
-    include_related: bool = False,
-) -> dict:
-    """按正文时间升序串联进程。与 search_logs 共用筛选，process 可传多个进程，排除没有时间的记录。
-    since/until 传带时区的 ISO 8601，next 原样传回 after。相同时间只保证稳定顺序。
-    可按 wo_code、task_id、actual_position、station、tag_id 等筛选。include_related 返回精简字段，命令请求附带同分卷同线程 30 秒内的相关事件。
-    related 是上下文，不计入直接命中数。遇到下一命令、不同对象或返回即停止。每页至多 10 条命中，每条至多 10 组关联事件。
-    """
-    return await asyncio.to_thread(
-        index.search,
-        terms or [],
-        filters,
-        limit,
-        after,
-        since,
-        until,
-        timeline=True,
-        include_related=include_related,
-    )
-
-
-@mcp.tool()
-async def read_log(
-    version: str, line: int = 1, count: int = 20, offset: int | None = None
-) -> dict:
-    """按不变的分卷版本和行号读原文。下一页使用返回的 next。"""
-    return await asyncio.to_thread(ledger.read_raw, version, line, count, offset)
-
-
-@mcp.tool()
-def list_projects(include_deleted: bool = False) -> dict:
-    """列出项目、固定标识、共享车间和 SVN 代码源。查历史可设 include_deleted=true。"""
-    with s.database() as db:
-        return projects.catalog(db, include_deleted)
-
-
-@mcp.tool()
-def list_labels(project: str = "", environment: str = "", base: str = "") -> dict:
-    """按项目、环境、基地依次缩小候选范围。未指定的上级不限。检索时用 tags 中的 环境=值、基地=值 和 shop。"""
-    with s.database() as db:
-        return labels.catalog(db, projects.resolve(db, project), environment, base)
-
-
-@mcp.tool()
-async def search_code(
-    project: str,
-    revision: str,
-    term: str,
-    source_name: str = "",
-    directory: str = ".",
-    extension: str = "",
-    regex: bool = False,
-    builds: bool = False,
-    names_only: bool = False,
-) -> dict:
-    """在指定 SVN 修订中搜代码；names_only=true 按文件路径片段查找候选。"""
-    return await asyncio.to_thread(
-        source.search_code,
-        project,
-        revision,
-        term,
-        source_name,
-        directory,
-        extension,
-        regex,
-        builds,
-        names_only,
-    )
-
-
-@mcp.tool()
-async def read_code(
-    project: str,
-    revision: str,
-    path: str,
-    source_name: str = "",
-    line: int = 1,
-    count: int = 30,
-    offset: int = 0,
-) -> dict:
-    """读取特定 SVN 修订和路径的源码片段。"""
-    return await asyncio.to_thread(
-        source.read_code, project, revision, path, source_name, line, count, offset
-    )
+# Import, expiry and manual deletion all change the same immutable log pieces.
+log_writer = threading.Lock()
 
 
 def dashboards():
@@ -251,7 +60,7 @@ def dashboards():
 
 def background(stop):
     configured = False
-    dash_retry = clean_at = 0
+    dash_retry = clean_at = reclaim_at = 0
     while not stop.is_set():
         try:
             if not configured and time.monotonic() >= dash_retry:
@@ -260,11 +69,16 @@ def background(stop):
                     configured = True
                 except httpx.HTTPError:
                     dash_retry = time.monotonic() + 15
-            if time.monotonic() >= clean_at:
-                ledger.cleanup()
-                clean_at = time.monotonic() + 120
-            if ledger.work_one():
-                continue
+            with log_writer:
+                deletion.resume()
+                if time.monotonic() >= clean_at:
+                    ledger.cleanup()
+                    clean_at = time.monotonic() + 120
+                if ledger.work_one():
+                    continue
+                if time.monotonic() >= reclaim_at:
+                    reclaim_at = time.monotonic() + 30
+                    reclaim.run()
         except Exception:
             log.exception("导入服务等待依赖恢复")
             stop.wait(3)
@@ -277,6 +91,7 @@ async def lifespan(app):
     # Do not serve partial tag counts or advertise readiness during index recovery.
     await asyncio.to_thread(index.initialize)
     await asyncio.to_thread(ledger.synchronize)
+    await asyncio.to_thread(deletion.resume)
     await asyncio.to_thread(archive.cleanup_inputs, startup=True)
     await asyncio.to_thread(ledger.restore_deliveries)
     await asyncio.to_thread(index.restore_analysis)
@@ -292,7 +107,7 @@ async def lifespan(app):
 
 
 app = FastAPI(title="现场日志", lifespan=lifespan)
-app.mount("/mcp", mcp.streamable_http_app())
+app.mount("/mcp", http_app)
 UI = s.ROOT / "frontend" / "dist"
 app.mount("/static", StaticFiles(directory=UI, check_dir=False), name="static")
 
@@ -322,6 +137,22 @@ def home():
 def health():
     index.request("GET", "/_cluster/health")
     return {"status": "ok"}
+
+
+@app.get("/api/storage")
+def storage_status():
+    return {**storage.status(), "index_reclaim": reclaim.pending()}
+
+
+@app.exception_handler(storage.InsufficientSpace)
+async def disk_full(_, exc):
+    return JSONResponse({"detail": str(exc)}, status_code=507)
+
+
+@app.exception_handler(storage.StorageUnavailable)
+async def disk_unavailable(_, exc):
+    log.warning("读取磁盘容量失败 %s", exc.__cause__)
+    return JSONResponse({"detail": str(exc)}, status_code=503)
 
 
 @app.get("/api/projects")
@@ -419,7 +250,24 @@ def remove_label(item: LabelEdit):
     return edit_label(item, remove=True)
 
 
-@app.post("/api/batches")
+class UploadRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def guarded(request):
+            # FastAPI spools multipart files before resolving endpoint dependencies.
+            await asyncio.to_thread(
+                storage.check_upload, request.headers.get("content-length")
+            )
+            return await handle(request)
+
+        return guarded
+
+
+uploads = APIRouter(route_class=UploadRoute)
+
+
+@uploads.post("/api/batches")
 def preview(project: str = Form(...), files: list[UploadFile] = File(...)):
     return {"id": archive.preview(files, project)}
 
@@ -428,6 +276,20 @@ def preview(project: str = Form(...), files: list[UploadFile] = File(...)):
 def history(before: str = "", limit: int = 50):
     with s.database() as db:
         return ledger.batch_page(db, before, max(1, min(limit, 100)))
+
+
+@app.delete("/api/batches/{bid}")
+def delete_batch(bid: str):
+    try:
+        with log_writer:
+            if not deletion.delete_batch(bid):
+                raise HTTPException(404, "批次不存在或已删除")
+    except deletion.BatchBusy as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (httpx.HTTPError, RuntimeError, OSError) as exc:
+        log.exception("批次清理中断")
+        raise HTTPException(503, "清理尚未完成，后台将自动重试，请稍后刷新") from exc
+    return {"deleted": bid}
 
 
 @app.get("/api/batches/{bid}")
@@ -470,14 +332,16 @@ class Assignment(BaseModel):
     source_hint: str = Field(default="", max_length=250)
 
 
-@app.post("/api/batches/{bid}/confirm")
+@uploads.post("/api/batches/{bid}/confirm")
 def confirm(bid: str, items: list[Assignment]):
     with s.database() as db:
         db.execute("BEGIN IMMEDIATE")
         expected = {
             r[0]
             for r in db.execute(
-                "SELECT id FROM files WHERE batch=? AND status='preview'", (bid,)
+                """SELECT id FROM files WHERE batch=? AND status='preview'
+                   AND batch NOT IN (SELECT batch FROM batch_deletions)""",
+                (bid,),
             )
         }
         if (
@@ -508,15 +372,19 @@ def confirm(bid: str, items: list[Assignment]):
     return {"queued": len(items)}
 
 
-@app.post("/api/batches/{bid}/retry")
+@uploads.post("/api/batches/{bid}/retry")
 def retry(bid: str, file_id: str | None = None):
     with s.database() as db:
         count = db.execute(
             """UPDATE files SET status='queued',error='' WHERE batch=? AND status='failed'
+               AND batch NOT IN (SELECT batch FROM batch_deletions)
                AND (? IS NULL OR id=?)""",
             (bid, file_id, file_id),
         ).rowcount
     return {"queued": count}
+
+
+app.include_router(uploads)
 
 
 class Query(BaseModel):

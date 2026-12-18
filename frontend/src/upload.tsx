@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
+  CirclePause,
   FileArchive,
   FileText,
   Files,
@@ -19,15 +20,19 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { api, message, fileSize, type Fields } from "@/lib/api";
+import { api, fileSize, type Fields } from "@/lib/api";
 import { FieldsForm, ManageLabels, resetLocation, useCatalog } from "./labels";
 import { ManageProjects, useProjects } from "./projects";
 import { HistoryList } from "./history";
 import { Warning, Steps, Title } from "./shared";
+import type { StorageStatus } from "./storage";
 import art from "./upload.svg";
 
-type Props = { preview: (id: string, fields: Fields) => void };
-export function Upload({ preview }: Props) {
+type Props = {
+  preview: (id: string, fields: Fields) => void;
+  storage: StorageStatus;
+};
+export function Upload({ preview, storage }: Props) {
   const projects = useProjects();
   const active = projects.rows.filter((p) => !p.deleted);
   const project = projects.selected;
@@ -38,15 +43,17 @@ export function Upload({ preview }: Props) {
   const [error, setError] = useState("");
   const input = useRef<HTMLInputElement>(null);
   const catalog = useCatalog(project || undefined);
+  const paused = storage.paused && storage.state !== undefined;
   useEffect(() => {
     setFields(resetLocation);
   }, [project]);
   function add(files: FileList | null) {
-    if (!files?.length || busy) return;
+    if (!files?.length || busy || paused) return;
     setError("");
     setFiles((old) => [...old, ...Array.from(files)]);
   }
   async function submit() {
+    if (storage.paused || busy) return;
     if (!files.length) {
       input.current?.click();
       return;
@@ -63,7 +70,7 @@ export function Upload({ preview }: Props) {
       });
       preview(batch.id, fields);
     } catch (e) {
-      setError(message(e));
+      setError(await storage.submissionError(e));
       setBusy(false);
     }
   }
@@ -83,7 +90,7 @@ export function Upload({ preview }: Props) {
                   variant="ghost"
                   size="sm"
                   className="text-primary"
-                  disabled={busy}
+                  disabled={busy || paused}
                   onClick={() => input.current?.click()}
                 >
                   <Plus />
@@ -93,7 +100,7 @@ export function Upload({ preview }: Props) {
             </div>
             <div
               className="file-area"
-              data-drag={drag}
+              data-drag={drag && !paused}
               onDragOver={(e) => {
                 e.preventDefault();
                 setDrag(true);
@@ -113,6 +120,7 @@ export function Upload({ preview }: Props) {
                 type="file"
                 id="files"
                 hidden
+                disabled={busy || paused}
                 multiple
                 accept=".log,.zip,.tar,.tar.gz,.tgz"
                 onChange={(e) => {
@@ -124,14 +132,25 @@ export function Upload({ preview }: Props) {
                 <button
                   className="drop-zone"
                   type="button"
+                  disabled={busy || paused}
                   onClick={() => input.current?.click()}
                 >
-                  <img src={art} width="155" height="105" alt="" />
-                  <strong>
-                    拖拽文件到此处，或<span>点击选择</span>
-                  </strong>
-                  <small>支持 .log、.zip、.tar、.tar.gz、.tgz</small>
-                  <small>可多选，自动解压嵌套压缩包</small>
+                  {paused ? (
+                    <>
+                      <CirclePause className="mb-3 size-12 text-destructive" />
+                      <strong className="text-destructive">已暂停上传</strong>
+                      <small>磁盘容量检查通过后可继续选择文件</small>
+                    </>
+                  ) : (
+                    <>
+                      <img src={art} width="155" height="105" alt="" />
+                      <strong>
+                        拖拽文件到此处，或<span>点击选择</span>
+                      </strong>
+                      <small>支持 .log、.zip、.tar、.tar.gz、.tgz</small>
+                      <small>可多选，自动解压嵌套压缩包</small>
+                    </>
+                  )}
                 </button>
               ) : (
                 <div className="selected-files">
@@ -243,19 +262,26 @@ export function Upload({ preview }: Props) {
         <div className="upload-footer">
           <p>
             <Info />
-            只需选择项目，其他信息均可留空
+            {paused
+              ? "上传暂停期间仍可查询和删除日志"
+              : "只需选择项目，其他信息均可留空"}
           </p>
           <Button
             id="preview-btn"
             size="lg"
             className="action"
             onClick={submit}
-            disabled={busy || !project}
+            disabled={busy || !project || storage.paused}
           >
             {busy ? (
               <>
                 <LoaderCircle className="animate-spin" />
                 正在上传并解包…
+              </>
+            ) : paused ? (
+              <>
+                <CirclePause />
+                已暂停上传
               </>
             ) : (
               <>
@@ -268,6 +294,7 @@ export function Upload({ preview }: Props) {
       </Card>
       <HistoryList
         recent
+        refreshStorage={storage.refresh}
         projectNames={
           new Map(projects.rows.map((p) => [p.project_key, p.name]))
         }

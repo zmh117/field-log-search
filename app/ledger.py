@@ -7,7 +7,7 @@ from bisect import bisect_left, bisect_right
 from itertools import groupby
 from pathlib import Path
 
-from . import archive, index, log_names, mes, projects
+from . import archive, index, log_names, mes, projects, reclaim
 from . import settings as s
 
 HEAD = re.compile(
@@ -540,11 +540,14 @@ def cleanup(at=None):
             (cutoff,),
         )
     archive.cleanup_inputs()
-    index.request(
+    removed = index.request(
         "POST",
         "/" + index.INDEX + "/_delete_by_query?conflicts=proceed&refresh=true",
         json={"query": {"range": {"expires": {"lte": index.instant(stamp)}}}},
     )
+    if removed.get("deleted"):
+        with s.database() as db:
+            reclaim.schedule(db)
 
 
 def batch_page(db, before, limit, project="", match="", file_args=()):

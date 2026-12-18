@@ -1,4 +1,10 @@
 name: field-log-search
+# Buildx uses the main context's basename in an ASCII-only gRPC header.
+x-build: &field-build
+  context: ./frontend
+  dockerfile: ../Dockerfile
+  additional_contexts:
+    repo: .
 services:
   search:
     image: opensearchproject/opensearch:2.19.3
@@ -39,11 +45,15 @@ services:
     restart: unless-stopped
   app:
     image: field-log-search-app:mvp
-    build: { context: ., target: app }
+    build: { <<: *field-build, target: app }
     environment:
       SEARCH_URL: http://search:9200
       FIELD_DATA: /data
+      FIELD_BIND: ${FIELD_BIND:-127.0.0.1}
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
       RETENTION_DAYS: ${RETENTION_DAYS:-90}
+      DISK_WARN_PERCENT: ${DISK_WARN_PERCENT:-85}
+      DISK_STOP_PERCENT: ${DISK_STOP_PERCENT:-90}
       MAX_BATCH_BYTES: &max_batch_bytes ${MAX_BATCH_BYTES:-2147483648}
       MAX_EXPANDED_BYTES: ${MAX_EXPANDED_BYTES:-21474836480}
       MAX_ARCHIVE_DEPTH: ${MAX_ARCHIVE_DEPTH:-5}
@@ -72,13 +82,20 @@ services:
     restart: unless-stopped
   official:
     image: field-log-search-official:mvp
-    build: { context: ., target: official }
+    build: { <<: *field-build, target: official }
     environment:
       OPENSEARCH_URL: http://reader:8081
       OPENSEARCH_NO_AUTH: "true"
+      OPENSEARCH_DYNAMIC_CONNECTION: "false"
+      OPENSEARCH_SETTINGS_ALLOW_WRITE: "false"
       OPENSEARCH_MAX_RESPONSE_SIZE: "1048576"
-      OPENSEARCH_ENABLED_TOOLS: SearchIndexTool,CountTool,IndexMappingTool
-      OPENSEARCH_DISABLED_TOOLS_REGEX: '^(?!(SearchIndexTool|CountTool|IndexMappingTool)$).*'
+      OPENSEARCH_ENABLED_TOOLS: SearchIndexTool,IndexMappingTool
+      OPENSEARCH_DISABLED_TOOLS_REGEX: '^(?!(SearchIndexTool|IndexMappingTool)$).*'
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9900/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
     networks: [agent]
     depends_on: [reader]
     restart: unless-stopped

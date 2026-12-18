@@ -50,11 +50,20 @@ export type Raw = { text: string; next: Cursor | null; encoding: string };
 export function message(e: unknown) {
   return e instanceof Error ? e.message : "请求失败，请稍后重试";
 }
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    detail: string,
+  ) {
+    super(detail);
+  }
+}
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await fetch("/api/" + path, init);
   if (!r.ok) {
     const body = await r.json().catch(() => null);
-    throw new Error(
+    throw new ApiError(
+      r.status,
       typeof body?.detail === "string"
         ? body.detail
         : r.status === 413
@@ -82,5 +91,6 @@ export function formatTime(value: number | string | null) {
 export function fileSize(size: number) {
   if (size < 1024) return size + " B";
   if (size < 1024 * 1024) return (size / 1024).toFixed(1) + " KB";
+  if (size >= 1024 ** 3) return (size / 1024 ** 3).toFixed(1) + " GiB";
   return (size / 1024 / 1024).toFixed(1) + " MB";
 }

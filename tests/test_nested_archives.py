@@ -44,6 +44,47 @@ class NestedArchives(unittest.TestCase):
         s.setup()
         self.incoming = s.DATA / "incoming"
 
+    def test_delete_preview_releases_its_pack_and_protects_queued_batch(self):
+        from app import deletion
+        from fastapi.testclient import TestClient
+        from app.main import app
+
+        client = TestClient(app)
+        self.addCleanup(client.close)
+        data = zip_bytes({"a.log": b"a", "b.log": b"b"})
+        original = self.preview("first.zip", data)["a.log"]
+        repeat = self.preview("second.zip", data)["a.log"]
+        url = "/api/batches/" + repeat["batch"]
+        self.assertEqual(len(list(self.incoming.glob("*.pack"))), 1)
+        self.assertEqual(client.delete(url).status_code, 202)
+        self.assertEqual(client.delete(url).status_code, 202)
+        self.assertTrue(client.get(url).json()["deleting"])
+        self.assertEqual(client.post(url + "/confirm", json=[]).status_code, 400)
+        deletion.resume()
+        self.assertFalse(list(self.incoming.glob("*.pack")))
+        self.assertEqual(client.get(url).status_code, 404)
+        self.assertEqual(client.delete(url).status_code, 404)
+        with s.database() as db:
+            db.execute("UPDATE files SET status='queued'")
+        kept = "/api/batches/" + original["batch"]
+        self.assertEqual(client.delete(kept).status_code, 409)
+        self.assertEqual(len(client.get(kept).json()["files"]), 2)
+        self.assertEqual((self.incoming / original["id"]).read_bytes(), b"a")
+
+    def test_cleanup_validates_the_whole_selection_before_queuing(self):
+        from fastapi.testclient import TestClient
+        from app.main import app
+
+        client = TestClient(app)
+        self.addCleanup(client.close)
+        ids = [self.preview(name, b"log")[name]["batch"] for name in ("x.log", "y.log")]
+        with s.database() as db:
+            db.execute("UPDATE files SET status='queued' WHERE batch=?", (ids[1],))
+        self.assertEqual(client.post("/api/cleanup", json={"ids": ids}).status_code, 409)
+        self.assertEqual(client.post("/api/cleanup", json={"ids": [ids[0], "missing"]}).status_code, 404)
+        self.assertEqual(client.post("/api/cleanup", json={"ids": []}).status_code, 422)
+        self.assertEqual(client.get("/api/cleanup").json()["batches"], [])
+
     def test_setup_preserves_existing_batch(self):
         old = self.preview("old.log", b"original")["old.log"]
         with s.database() as db:

@@ -100,9 +100,12 @@ DELIVERIES = {
 
 
 def initialize():
+    # Even a small batch can account for most bytes in a shared segment.
+    expunge = {"index.merge.policy.expunge_deletes_allowed": 0}
     extra = {k: {"type": "keyword", "ignore_above": 512} for k in mes.KEYS}
     extra.update(deliveries=DELIVERIES, mes_version={"type": "integer"})
     if client.head("/" + INDEX).status_code == 200:
+        request("PUT", f"/{INDEX}/_settings", json=expunge)
         mapping = request("GET", f"/{INDEX}/_mapping")[INDEX]["mappings"]
         missing = {k: v for k, v in extra.items() if k not in mapping["properties"]}
         if missing:
@@ -156,7 +159,7 @@ def initialize():
         "PUT",
         "/" + INDEX,
         json={
-            "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+            "settings": {"number_of_shards": 1, "number_of_replicas": 0, **expunge},
             "mappings": {"dynamic": "strict", "properties": fields},
             "aliases": {ALIAS: {"filter": visibility(0)}},
         },

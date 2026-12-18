@@ -1,8 +1,8 @@
 fastapi==0.115.12
 uvicorn==0.34.3
 python-multipart==0.0.20
-mcp==1.12.4
+mcp==2.3.0
 httpx==0.28.1
-pydantic==2.11.7
+pydantic==2.14.4
 pydantic-settings==2.10.1
 sse-starlette==3.0.3

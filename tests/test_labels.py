@@ -16,6 +16,7 @@ class SharedLabels(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.enterContext(patch.object(s, "DATA", Path(temp.name)))
+        self.enterContext(patch("app.storage.search_disks", return_value=[]))
         self.enterContext(
             patch.object(
                 s,

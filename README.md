@@ -4,19 +4,21 @@
 
 ## 在虚拟机启动
 
-准备 Linux、Docker Engine、Compose v2 或更新版本，以及本地 SSD。可在工作台直接新建项目，也可在 `config/projects.json` 预设项目和 SVN 代码源。首次启用共享标签时，系统从配置的 `workshops` 和历史批次读取车间候选。之后在工作台维护，重启不会恢复已删除的选项。保留期默认 90 个自然日，时区默认 Asia/Shanghai。运行目录包含本仓库全部文件。
+准备 Linux、Docker Engine、支持 `additional_contexts` 的 Docker Compose 和 BuildKit，以及本地 SSD。可在工作台直接新建项目，也可在 `config/projects.json` 预设项目和 SVN 代码源。首次启用共享标签时，系统从配置的 `workshops` 和历史批次读取车间候选。之后在工作台维护，重启不会恢复已删除的选项。保留期默认 90 个自然日，时区默认 Asia/Shanghai。运行目录包含本仓库全部文件。
 
 ```sh
 sudo sysctl -w vm.max_map_count=262144
 cp -n .env.example .env
-sh scripts/build.sh
+docker compose build
 docker compose up -d --no-build --wait --wait-timeout 300
 docker compose ps
 ```
 
+项目目录名可以包含中文。Compose 使用 `frontend` 作为主构建目录，另从 `repo` 读取后端源码、依赖清单和示例配置。原有的 `sh scripts/build.sh` 也会执行同一条构建命令。运行时从挂载的 `config/` 读取实际项目配置。
+
 本机访问 `http://127.0.0.1:18760/`。在公司虚拟机的 `.env` 中将 `FIELD_BIND` 改成虚拟机内网 IPv4 地址，重新运行上述启动命令，同事即可打开 `http://虚拟机内网地址:18760/`。开放该端口给公司内网，搜索节点、导入账本及原文卷只供内部服务使用。Linux 重启后需保持上述内核设置，按运维习惯写入 sysctl 配置。服务启用自动重启。
 
-Compose 部署一个单节点 OpenSearch 2.19.3、同版 Dashboards、官方 MCP 0.9.0、上传应用和内网代理。首次构建和拉取镜像需要联网。单机部署的停机会同时影响上传和查询。
+Compose 部署一个单节点 OpenSearch 2.19.3、同版 Dashboards、官方 OpenSearch MCP 0.12.0、上传应用和内网代理。两个 MCP 入口均使用 Python SDK 2.3.0。首次构建和拉取镜像需要联网。单机部署的停机会同时影响上传和查询。
 
 ### 设置日志保留天数
 
@@ -41,6 +43,18 @@ docker compose up -d --no-deps --no-build --wait app
 3. 点击「确认导入」。批次地址可分享，队列在虚拟机后台运行。文件状态显示新增、追加、重复或失败。损坏的归档应重新上传；暂时无法完成索引的文件可以单独重试。
 4. 点击「查看本批日志」，搜索批次号或 SQL 片段。每行填写一个候选词时取任一命中。打开命中旁的文件和行号查看原文，长记录可以继续读取。「日志探索」打开 Dashboards 的 Discover 页面，供同事进一步筛选或保存查询，安装时会创建 `field-logs` 数据视图。
 5. 「导入记录」每页列出 50 批，可继续加载更早的批次。每个批次都保留确认时的车间和文件标签。正文时间用于排查故障，首次成功导入日用于计算到期日。轮转后的同名分卷有独立引用。已经确认的前缀追加按字节范围分别到期。完整重复交付沿用原文引用，每次上传的标签分别保存。需要区分来源时请保持项目、车间和来源标识准确。
+
+### 删除日志和磁盘预警
+
+在「最近导入」「导入记录」或批次详情中点「删除」，核对项目、批次编号、上传时间和文件数后确认。**删除以整批为单位，影响所有使用者，无法撤销。** 网页沿用内网共享权限，能访问工作台的同事都可以删除批次。正在导入或发布索引的批次须等处理结束。
+
+- 删除会移除该批导入记录、暂存文件、批次标签关联，以及其他批次不再使用的原文和索引。项目、共享标签候选、上传人电脑上的文件不受影响。
+- 多批共用同一份日志时，其他批次仍能查询和回读。删除追加批次只清理无人使用的部分。删除重复批次不一定释放大量空间。
+- 删除时同步移除独占的 OpenSearch 索引文档，更新共用记录的批次和标签。手动删除或到期清理后，后台在导入空闲时合并含删除记录的索引段，主动回收空间。工作台会显示回收任务状态。若临时空间不足或 OpenSearch 仍为恢复分片保留近期的删除记录，后台会自动重试。实际释放量以磁盘可用空间变化为准。
+- 工作台每 30 秒检查日志目录、上传临时目录和 OpenSearch 节点的磁盘容量，显示可用空间占比最低的磁盘。默认用量达到 **85%** 时显示橙色预警，达到 **90%** 时显示红色提示，暂停新上传、确认导入和失败重试。已进入队列的任务仍会处理。读取不到容量时也暂停新提交。
+- 可从提示条进入「清理日志」。用量降到停传线以下后自动恢复，也可以点「刷新容量」立即检查。若预计暂存或解压本批文件会达到停传线，服务会拒绝这次提交，可清理空间或拆包后重试。
+
+在项目根目录的 `.env` 中设置 `DISK_WARN_PERCENT=85` 和 `DISK_STOP_PERCENT=90` 可调整阈值。两者均为 1 至 99 的整数，预警值必须小于停传值。修改后执行 `docker compose up -d --no-deps --no-build --wait app`。
 
 ### 重复交付现场压缩包
 
@@ -101,12 +115,23 @@ Dashboards 默认使用简体中文。Compose 挂载 `config/dashboards-i18n`，
 
 ## Agent 接入
 
-支持 Streamable HTTP 的客户端可连接同一个入口下的两个地址。
+多人可用各自的客户端同时连接同一台服务器。两个地址均提供无状态 Streamable HTTP，支持 `2026-07-28` 协议及使用 `initialize` 的旧版客户端。服务端不分配会话 ID，不保存上一次的查询条件。每次调用都要带齐筛选条件，翻页时由客户端传回游标。
 
 | 地址 | 工具 |
 | --- | --- |
 | `/mcp` | 项目 MCP。查询项目和标签、上传批次、日志统计、时间线和证据原文，以及指定 SVN 修订的代码。 |
-| `/opensearch/mcp` | 官方 MCP。通过只读代理使用 `SearchIndexTool`、`IndexMappingTool` 查询 `field-logs`。可用工具以客户端实际列表为准。 |
+| `/opensearch/mcp` | 官方 MCP。仅开放 `SearchIndexTool` 和 `IndexMappingTool`，通过固定的只读代理访问 `field-logs`。 |
+
+两个入口只提供查询。使用者共享全部项目的读取权限，工作台的上传和删除也对所有能访问网页的同事开放。仅向可信内网开放服务。默认绑定本机，内网部署时在 `.env` 设置 `FIELD_BIND` 为服务器的内网 IPv4 地址。若客户端通过其他域名或 IP 访问，在 `MCP_ALLOWED_HOSTS` 中列出项目 MCP 的额外主机名，例如 `MCP_ALLOWED_HOSTS=logs.example.com,10.0.0.20`。填写服务器地址，省略协议和端口。
+
+升级已有部署时，等待当前批次导入结束，执行下列命令。保持 `app` 单进程运行，MCP 查询可并发处理，后台导入、到期清理和删除使用同一把写锁。若还调整了绑定地址或端口，按「在虚拟机启动」一节更新 `web` 端口映射。
+
+```sh
+docker compose build
+docker compose up -d --no-deps --no-build --wait --wait-timeout 300 app official
+```
+
+官方 MCP 容器只接入内部网络。启动时若出现 `Error generating tools` 并提示无法连接 `raw.githubusercontent.com`，表示它无法在线生成额外工具。此部署使用包内自带的两个查询工具，可用下文的并发测试确认。
 
 以 Codex 客户端为例，将下面的主机地址替换为内网地址。
 
@@ -198,6 +223,14 @@ FIELD_PORT=18761 docker compose -p field-restore up -d --no-build --wait
 恢复后打开备份前保存的批次链接，在恢复地址查询同一条记录并核对分卷版本、行号与正文。回退应用版本时恢复相同时间点的程序、配置与两份卷，检查完历史引用再开放内网入口。
 
 ## 验证
+
+### MCP 并发查询
+
+服务启动后，可在没有批次写入或到期的时段运行以下测试。它先用临时账本检查并发查询互不串用项目，再通过内网代理用新旧协议同时查询两个入口，核对只读工具和记录总数。测试不上传或删除现场日志。
+
+```sh
+docker compose run --rm --no-deps -e FIELD_TEST_MCP_URL=http://web -v "./tests:/srv/field/tests:ro" app python -m unittest discover -s tests -p test_mcp.py -v
+```
 
 ### 对比两版 MCP
 

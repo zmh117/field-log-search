@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   Check,
   ChevronRight,
@@ -16,6 +16,7 @@ import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
 import {
   api,
+  ApiError,
   send,
   message,
   fileSize,
@@ -26,6 +27,8 @@ import {
 } from "@/lib/api";
 import { FieldsForm, ManageLabels, mergeFields, useCatalog } from "./labels";
 import { Busy, CopyId, Steps, Title, Warning } from "./shared";
+import { DeleteBatch } from "./delete-batch";
+import type { StorageStatus } from "./storage";
 
 const state = {
   done: "完成",
@@ -44,15 +47,17 @@ function filled(fields: Fields): Fields {
 }
 function summarize(fields: Fields) {
   const { 环境, 基地, 车间: shop, 文件标签: tags, ...labels } = filled(fields);
-  return [
-    环境,
-    基地,
-    shop,
-    ...Object.entries(labels).map(([k, v]) => k + "=" + v),
-    tags,
-  ]
-    .filter(Boolean)
-    .join(" · ") || "设置车间和标签（可选）";
+  return (
+    [
+      环境,
+      基地,
+      shop,
+      ...Object.entries(labels).map(([k, v]) => k + "=" + v),
+      tags,
+    ]
+      .filter(Boolean)
+      .join(" · ") || "设置车间和标签（可选）"
+  );
 }
 function assignment(f: LogFile, fields: Fields, source: string) {
   const { 车间: shop, 文件标签: free, ...labels } = filled(fields);
@@ -118,7 +123,15 @@ function FileEditor({
     </details>
   );
 }
-export function BatchPage({ id, initial }: { id: string; initial: Fields }) {
+export function BatchPage({
+  id,
+  initial,
+  storage,
+}: {
+  id: string;
+  initial: Fields;
+  storage: StorageStatus;
+}) {
   const [batch, setBatch] = useState<Detail>();
   const catalog = useCatalog(batch?.project_key);
   const [error, setError] = useState("");
@@ -129,7 +142,6 @@ export function BatchPage({ id, initial }: { id: string; initial: Fields }) {
   const [dir, setDir] = useState("");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
-  const top = useRef<HTMLDivElement>(null);
   const [reload, setReload] = useState(0);
   useEffect(() => {
     let cancelled = false,
@@ -146,6 +158,10 @@ export function BatchPage({ id, initial }: { id: string; initial: Fields }) {
       } catch (e) {
         if (!cancelled) {
           setError(message(e));
+          if (e instanceof ApiError && e.status === 404) {
+            setBatch(undefined);
+            return;
+          }
           timer = window.setTimeout(poll, 4000);
         }
       }
@@ -197,6 +213,7 @@ export function BatchPage({ id, initial }: { id: string; initial: Fields }) {
     setError("");
   }
   async function submit(retry = false, fileId = "") {
+    if (busy || storage.paused) return;
     try {
       setBusy(true);
       if (retry)
@@ -214,13 +231,13 @@ export function BatchPage({ id, initial }: { id: string; initial: Fields }) {
       }
       setReload((n) => n + 1);
     } catch (e) {
-      setError(message(e));
+      setError(await storage.submissionError(e));
       setBusy(false);
     }
-    top.current?.scrollIntoView({ block: "start" });
+    window.scrollTo(0, 0);
   }
   return (
-    <div ref={top}>
+    <div>
       <Title
         back="?page=history"
         action={<Steps step={pending.length || running ? 1 : 2} />}
@@ -243,22 +260,30 @@ export function BatchPage({ id, initial }: { id: string; initial: Fields }) {
               )}
             </div>
           </div>
-          {pending.length ? (
-            <ManageLabels
-              catalog={catalog}
-              projectName={batch.project}
-              initial={defaults}
-              removed={drop}
+          <div className="flex flex-wrap items-center gap-2">
+            <DeleteBatch
+              batch={batch}
+              count={files.length}
+              disabled={busy || running}
+              onDeleted={() => location.replace("?page=history")}
             />
-          ) : (
-            <Button asChild>
-              <a href={"?page=search&batches=" + id}>
-                <Search />
-                查看本批日志
-                <ChevronRight />
-              </a>
-            </Button>
-          )}
+            {pending.length ? (
+              <ManageLabels
+                catalog={catalog}
+                projectName={batch.project}
+                initial={defaults}
+                removed={drop}
+              />
+            ) : (
+              <Button asChild>
+                <a href={"?page=search&batches=" + id}>
+                  <Search />
+                  查看本批日志
+                  <ChevronRight />
+                </a>
+              </Button>
+            )}
+          </div>
         </div>
         {!!pending.length && (
           <p className="text-sm text-muted-foreground">
@@ -358,7 +383,7 @@ export function BatchPage({ id, initial }: { id: string; initial: Fields }) {
                   size="sm"
                   className="mt-2"
                   variant="outline"
-                  disabled={busy}
+                  disabled={busy || storage.paused}
                   onClick={() => submit(true, f.id)}
                 >
                   重试此文件
@@ -391,17 +416,17 @@ export function BatchPage({ id, initial }: { id: string; initial: Fields }) {
               className="action"
               id="confirm"
               size="lg"
-              disabled={busy}
+              disabled={busy || storage.paused}
               onClick={() => submit()}
             >
               {busy ? <LoaderCircle className="animate-spin" /> : <Check />}
-              确认导入
+              {storage.paused ? "已暂停导入" : "确认导入"}
             </Button>
           )}
           {!!failures.length && (
             <Button
               variant="outline"
-              disabled={busy}
+              disabled={busy || storage.paused}
               onClick={() => submit(true)}
             >
               <RefreshCw />

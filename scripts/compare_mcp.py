@@ -12,8 +12,7 @@ import json
 import re
 import time
 
-from mcp import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+from mcp import Client
 import tiktoken
 
 
@@ -41,7 +40,7 @@ async def run(session, args):
         start = time.perf_counter()
         res = await session.call_tool(name, kw)
         stats["ms"] += (time.perf_counter() - start) * 1000
-        if res.isError:
+        if res.is_error:
             raise RuntimeError(f"{name} 调用失败")
         text = res.content[0].text
         stats.update(
@@ -235,11 +234,9 @@ async def main():
     for key in ["project", "shop", "task", "cell", "work-order", "since", "until"]:
         p.add_argument("--" + key, required=True)
     args = p.parse_args()
-    async with streamablehttp_client(args.url) as (rx, tx, _):
-        async with ClientSession(rx, tx) as session:
-            await session.initialize()
-            result = await run(session, args)
-            print(json.dumps(result, ensure_ascii=False, indent=2))
+    async with Client(args.url) as client:
+        result = await run(client, args)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

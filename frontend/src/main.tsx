@@ -20,6 +20,7 @@ import { HistoryList } from "./history";
 import { BatchPage } from "./batch";
 import { Logs, Evidence } from "./search";
 import { Title } from "./shared";
+import { StorageNotice, useStorage } from "./storage";
 import logo from "./logo.svg";
 import "./style.css";
 
@@ -95,6 +96,7 @@ function Header({ page }: { page: string }) {
   );
 }
 function App() {
+  const storage = useStorage();
   const url = new URLSearchParams(location.search);
   const [batch, setBatch] = useState<string>(history.state?.draft?.batch || "");
   const page = url.has("ref") ? "raw" : url.get("page") || "upload";
@@ -118,13 +120,15 @@ function App() {
         }
       />
       <main className="wrap">
+        <StorageNotice storage={storage} history={view === "history"} />
         {view === "history" ? (
           <>
             <Title>导入记录</Title>
-            <HistoryList />
+            <HistoryList refreshStorage={storage.refresh} />
           </>
         ) : view === "detail" ? (
           <BatchPage
+            storage={storage}
             key={batch || url.get("batch")}
             id={batch || url.get("batch") || ""}
             initial={history.state?.draft?.fields || {}}
@@ -135,6 +139,7 @@ function App() {
           <Evidence reference={url.get("ref") || ""} />
         ) : (
           <Upload
+            storage={storage}
             preview={(id, fields) => {
               history.pushState(
                 { draft: { batch: id, fields } },

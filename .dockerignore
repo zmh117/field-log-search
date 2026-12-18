@@ -4,7 +4,8 @@
 .codex
 logs
 现场日志
-__pycache__
+**/__pycache__
+**/.DS_Store
 .env
 frontend/node_modules
 frontend/dist
