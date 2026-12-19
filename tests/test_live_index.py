@@ -18,7 +18,16 @@ from unittest.mock import patch
 
 import httpx
 
-from app import archive, deletion, index, ledger, projects, settings as s
+from app import (
+    archive,
+    deletion,
+    index,
+    ledger,
+    log_files,
+    projects,
+    settings as s,
+    storage,
+)
 
 
 @unittest.skipUnless(
@@ -214,6 +223,134 @@ class IndexIntegration(unittest.TestCase):
         deletion.resume()
         self.assertFalse(list((s.DATA / "incoming").iterdir()))
         self.assertEqual(index.search()["total"], 0)
+
+    def test_host_removal_after_migration_and_restart(self):
+        first = self.stage(b"move old log\n")
+        ledger.work_one()
+        old = self.status(first)["version"]
+        waiting = self.stage(b"cancel old input\n")
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        log_files.attach(directory)
+        self.addCleanup(log_files.attach, None)
+        list(log_files.migrate())
+        self.assertEqual((directory / "pieces" / old).read_text(), "move old log\n")
+        self.assertFalse(list((s.DATA / "pieces").iterdir()))
+        (directory / "incoming" / self.status(waiting)["id"]).unlink()
+        log_files.reconcile()
+        deletion.resume()
+        kept = self.stage(b"preserve new log\n", shop="other")
+        ledger.work_one()
+        log_files.inventory()
+        listing = (directory / "清单.tsv").read_text()
+        self.assertIn("pieces/" + old, listing)
+        self.assertIn(first, listing)
+        self.assertIn(self.status(kept)["path"], listing)
+        (directory / "pieces" / old).unlink()
+        log_files.attach(directory)
+        log_files.reconcile()
+        self.assertEqual(deletion.status()["batches"], [first])
+        deletion.resume()
+        self.assertEqual(index.search()["total"], 1)
+        self.assertEqual(
+            ledger.read_raw(self.status(kept)["version"])["text"], "preserve new log\n"
+        )
+        with self.assertRaisesRegex(ValueError, "不匹配"):
+            log_files.attach(self.enterContext(tempfile.TemporaryDirectory()))
+        self.assertFalse(deletion.status()["batches"])
+
+    def test_manually_removing_a_shared_prefix_keeps_later_log_lines(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        log_files.attach(directory)
+        self.addCleanup(log_files.attach, None)
+        first = self.stage(b"original line\n")
+        second = self.stage(b"original line\nappended line\n")
+        ledger.work_one()
+        ledger.work_one()
+        suffix = self.status(second)["version"]
+        (directory / "pieces" / self.status(first)["version"]).unlink()
+        log_files.reconcile()
+        self.assertCountEqual(deletion.status()["batches"], [first, second])
+        deletion.resume()
+        self.assertFalse(deletion.status()["batches"])
+        self.assertEqual(index.search(["original"])["total"], 0)
+        self.assertEqual(index.search(["appended"])["total"], 1)
+        self.assertEqual(ledger.read_raw(suffix, line=2)["text"], "appended line\n")
+        self.assertTrue((directory / "pieces" / suffix).exists())
+        with self.assertRaises(LookupError):
+            ledger.read_raw(suffix, line=1)
+
+    def test_interrupted_bulk_is_not_reported_clean_until_removed(self):
+        kept = self.stage(b"untouched\n")
+        ledger.work_one()
+        bid = self.stage(b"partial\n", shop="second")
+        bulk = index.bulk
+
+        def stop(ops):
+            bulk(ops)
+            raise SystemExit()
+
+        with patch.object(index, "bulk", stop), self.assertRaises(SystemExit):
+            ledger.work_one()
+        deletion.enqueue([bid], cancel_pending=True)
+        with (
+            patch.object(index, "read_only", return_value=True),
+            self.assertRaises(deletion.BatchBusy),
+        ):
+            deletion.resume()
+        self.assertEqual(deletion.status()["batches"], [bid])
+        self.assertEqual(
+            index.request("GET", "/" + index.INDEX + "/_count")["count"], 2
+        )
+        deletion.resume()
+        self.assertFalse(deletion.status()["batches"])
+        self.assertEqual(
+            index.request("GET", "/" + index.INDEX + "/_count")["count"], 1
+        )
+        self.assertEqual(index.search()["hits"][0]["batch_id"], kept)
+
+    def test_empty_index_creation_failure_does_not_block_cleanup(self):
+        from app.main import prepare_index
+
+        bid = self.stage(b"last\n")
+        ledger.work_one()
+        deletion.enqueue([bid])
+        try:
+            with patch.object(
+                index, "initialize", side_effect=RuntimeError("create blocked")
+            ):
+                self.assertEqual(deletion.resume(), "rebuild")
+            self.assertFalse(deletion.status()["batches"])
+            self.assertFalse(ledger.list_batches()["batches"])
+            self.assertTrue(storage.status()["index_missing"])
+            self.assertEqual(index.search()["total"], 0)
+        finally:
+            prepare_index()
+        self.assertFalse(storage.status()["index_missing"])
+        self.stage(b"new\n")
+        self.assertTrue(ledger.work_one())
+        self.assertEqual(index.search()["total"], 1)
+
+    def test_disk_pressure_mid_copy_keeps_input_and_rolls_back_index(self):
+        from errno import ENOSPC
+
+        bid = self.stage(b"keep staged\n")
+
+        def interrupted(src, dst):
+            dst.write(src.read(3))
+            raise OSError(ENOSPC, "full")
+
+        with (
+            patch("app.ledger.shutil.copyfileobj", interrupted),
+            self.assertRaises(storage.InsufficientSpace),
+        ):
+            ledger.work_one()
+        self.assertFalse(list((s.DATA / "pieces").iterdir()))
+        self.assertEqual(
+            index.request("GET", "/" + index.INDEX + "/_count")["count"], 0
+        )
+        self.assertEqual(self.status(bid)["status"], "queued")
+        self.assertTrue(ledger.work_one())
+        self.assertEqual(self.status(bid)["status"], "done")
 
     def test_cleanup_while_index_is_read_only(self):
         from fastapi.testclient import TestClient

@@ -71,7 +71,7 @@ function Header({ page }: { page: string }) {
               ? "检查连接"
               : health
                 ? "检索服务在线"
-                : "检索服务离线"}
+                : "账本或检索异常"}
           </span>
           <Popover>
             <PopoverTrigger asChild>

@@ -2,6 +2,9 @@ import asyncio
 import json
 import logging
 import os
+import shutil
+import sqlite3
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -21,6 +24,7 @@ from . import (
     index,
     labels,
     ledger,
+    log_files,
     projects,
     reclaim,
     settings as s,
@@ -63,15 +67,74 @@ def prepare_index():
     index.restore_analysis()
 
 
-def background(stop):
-    # Only this worker changes pieces and the index. HTTP requests just persist
-    # selections, so a slow import or segment merge cannot block the web UI.
+def setup_local():
+    try:
+        s.setup()
+        log_files.attach(os.environ.get("FIELD_LOG_ROOT"))
+        archive.cleanup_inputs(startup=True)
+        ledger.cleanup_pieces()
+    except log_files.MountError as exc:
+        app.state.mount_error = str(exc)
+    except (OSError, sqlite3.Error) as exc:
+        if not s.disk_full(exc):
+            raise
+        log.warning("数据卷已满，等待空间恢复后重新打开导入账本")
+    else:
+        app.state.mount_error = None
+        app.state.initialized = True
+        return True
+    return False
+
+
+def background(stop, initialized=True):
+    # Serialize imports and logical deletions. The segment merge runs separately.
     configured = ready = False
     dash_retry = clean_at = reclaim_at = import_at = 0
+    scan_at = move_at = refresh_at = 0
+    previous = None
+    migration = None
     while not stop.is_set():
         try:
-            if deletion.resume():
+            if not initialized:
+                initialized = setup_local()
+                if not initialized:
+                    stop.wait(3)
+                    continue
+            now = time.monotonic()
+            mounted = log_files.mounted()
+            if mounted and now >= move_at:
+                # Progress even when a previous deletion is waiting for writes.
+                # Yield to new cleanup requests between short migration runs.
+                if migration is None:
+                    migration = log_files.migrate()
+                try:
+                    while time.monotonic() < now + 0.25 and not stop.is_set():
+                        next(migration)
+                except (StopIteration, OSError) as exc:
+                    if isinstance(exc, OSError):
+                        log.warning("日志迁移稍后重试 %s", exc)
+                    migration = None
+                    move_at = now + 60
+            if mounted and now >= scan_at:
+                scan_at = now + 5
+                signature = tuple(
+                    (log_files.root() / d).stat().st_mtime_ns for d in log_files.FOLDERS
+                )
+                if signature != previous or now >= refresh_at:
+                    log_files.reconcile()
+                    previous = signature
+                    refresh_at = now + 60
+                    try:
+                        log_files.inventory()
+                    except OSError as exc:
+                        log.warning("磁盘清单暂时无法更新 %s", exc)
+            cleaned = deletion.resume()
+            if cleaned:
+                if cleaned == "rebuild":
+                    ready = False
                 reclaim_at = 0
+                continue
+            if migration is not None:
                 continue
             now = time.monotonic()
             if not ready:
@@ -98,9 +161,24 @@ def background(stop):
                 import_at = now + 1
             if now >= reclaim_at:
                 reclaim_at = now + 30
+                s.maintain_reserve()
                 reclaim.compact_ledger()
                 reclaim.run()
+        except log_files.MountError as exc:
+            app.state.mount_error = str(exc)
+            app.state.initialized = initialized = False
+            migration = previous = None
+            scan_at = move_at = 0
+            stop.wait(3)
+        except storage.InsufficientSpace:
+            import_at = time.monotonic() + 15
+            stop.wait(1)
         except deletion.BatchBusy:
+            if migration is not None:
+                continue
+            stop.wait(3)
+        except httpx.HTTPError as exc:
+            log.warning("等待检索服务恢复 %s", type(exc).__name__)
             stop.wait(3)
         except Exception:
             log.exception("导入服务等待依赖恢复")
@@ -110,13 +188,14 @@ def background(stop):
 
 @asynccontextmanager
 async def lifespan(app):
-    s.setup()
-    await asyncio.to_thread(archive.cleanup_inputs, startup=True)
+    app.state.initialized = False
+    app.state.mount_error = None
+    initialized = await asyncio.to_thread(setup_local)
     # The cleanup endpoints must also boot during a flood-stage write block.
     stop = threading.Event()
-    worker = threading.Thread(target=background, args=(stop,), daemon=True)
-    worker.start()
+    worker = threading.Thread(target=background, args=(stop, initialized), daemon=True)
     async with mcp.session_manager.run():
+        worker.start()
         try:
             yield
         finally:
@@ -153,17 +232,73 @@ def home():
 
 @app.get("/api/health")
 def health():
-    index.request("GET", "/_cluster/health")
+    if not getattr(app.state, "initialized", True):
+        raise HTTPException(503, "导入账本或日志目录暂不可用")
+    try:
+        with s.database() as db:
+            db.execute("SELECT id FROM publication").fetchone()
+            if shutil.disk_usage(s.DATA).free < 65536:
+                raise storage.InsufficientSpace()
+        index.request(
+            "POST",
+            f"/{index.ALIAS}/_search",
+            json={"size": 0, "query": {"match_none": {}}},
+            timeout=3,
+        )
+    except (
+        sqlite3.Error,
+        OSError,
+        storage.InsufficientSpace,
+        httpx.HTTPError,
+        RuntimeError,
+    ):
+        raise HTTPException(503, "导入账本或日志索引暂不可用") from None
     return {"status": "ok"}
 
 
 @app.get("/api/storage")
 def storage_status():
+    state = storage.status()
+    if os.environ.get("FIELD_LOG_ROOT"):
+        state["host_directory"] = os.environ.get("FIELD_LOG_DIR")
+    if not getattr(app.state, "initialized", True):
+        return {
+            **state,
+            "level": "blocked",
+            "mount_error": app.state.mount_error,
+            "ledger_unavailable": not app.state.mount_error,
+            "usage": None,
+            "index_reclaim": None,
+        }
+    try:
+        pending = reclaim.pending()
+        usage = storage.project_usage()
+    except (sqlite3.Error, OSError) as exc:
+        if not s.disk_full(exc):
+            raise
+        return {
+            **state,
+            "level": "blocked",
+            "ledger_unavailable": True,
+            "usage": None,
+            "index_reclaim": None,
+        }
     return {
-        **storage.status(),
-        "index_reclaim": reclaim.pending(),
-        "usage": storage.project_usage(),
+        **state,
+        "index_reclaim": pending,
+        "usage": usage,
     }
+
+
+@app.exception_handler(sqlite3.Error)
+@app.exception_handler(OSError)
+async def local_error(_, exc):
+    if not s.disk_full(exc):
+        raise exc
+    return JSONResponse(
+        {"detail": "磁盘空间已耗尽，操作未完成。请释放磁盘空间后重试。"},
+        status_code=507,
+    )
 
 
 @app.exception_handler(storage.InsufficientSpace)
@@ -277,10 +412,25 @@ class UploadRoute(APIRoute):
         handle = super().get_route_handler()
 
         async def guarded(request):
+            if not getattr(app.state, "initialized", True):
+                if app.state.mount_error:
+                    raise storage.StorageUnavailable(app.state.mount_error)
+                raise storage.InsufficientSpace("导入账本暂不可用，请先释放磁盘空间。")
             # FastAPI spools multipart files before resolving endpoint dependencies.
-            await asyncio.to_thread(
-                storage.check_upload, request.headers.get("content-length")
-            )
+            length = request.headers.get("content-length", "")
+            await asyncio.to_thread(storage.check_upload, length)
+            if (
+                request.headers.get("content-type", "")
+                .lower()
+                .startswith("multipart/form-data")
+            ):
+                # Charge the parser's temporary files until their bytes are on
+                # disk. FastAPI reuses this form and closes it after the route.
+                with storage.reserve(
+                    tempfile.gettempdir(),
+                    int(length) if length.isdecimal() else s.MAX_UPLOAD,
+                ):
+                    await request.form()
             return await handle(request)
 
         return guarded

@@ -1,5 +1,8 @@
+import errno
 import io
+import sqlite3
 import tempfile
+import threading
 import unittest
 import zipfile
 from pathlib import Path
@@ -8,8 +11,18 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from app import deletion, index, ledger, reclaim, settings as s, storage
-from app.main import app
+from app import (
+    archive,
+    deletion,
+    index,
+    ledger,
+    log_files,
+    reclaim,
+    settings as s,
+    source,
+    storage,
+)
+from app.main import app, setup_local
 
 
 class StorageTests(unittest.TestCase):
@@ -31,6 +44,141 @@ class StorageTests(unittest.TestCase):
                 return_value={"nodes": {"server": {"fs": {"total": self.node}}}},
             )
         )
+
+    def test_reserve_released_before_ledger_access_and_restored_when_safe(self):
+        s.maintain_reserve()
+        reserve = s.DATA / ".cleanup-reserve"
+        self.assertGreater(reserve.stat().st_size, 0)
+        self.disk.free = 0
+        self.assertEqual(self.client.get("/api/batches").status_code, 200)
+        self.assertFalse(reserve.exists())
+        s.maintain_reserve()
+        self.assertFalse(reserve.exists())
+        self.disk.free = 50000
+        s.maintain_reserve()
+        self.assertTrue(reserve.is_file())
+
+    def test_reservations_cover_concurrent_writes_and_are_released(self):
+        self.disk.free = 19000
+        with storage.reserve(s.DATA, 5000):
+            with self.assertRaises(storage.InsufficientSpace):
+                with storage.reserve(s.DATA / "incoming", 5000):
+                    self.fail("两次预留合计超过停传线")
+        with storage.reserve(s.DATA, 5000):
+            pass
+
+    def test_wrong_mount_does_not_trigger_deletion_or_stop_the_ui(self):
+        self.disk.free = 80000
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        log_files.attach(directory)
+        self.addCleanup(log_files.attach, None)
+        response = self.client.post(
+            "/api/batches",
+            data={"project": next(iter(s.projects()))},
+            files={"files": ("keep.log", b"keep")},
+        )
+        bid = response.raise_for_status().json()["id"]
+        empty = self.enterContext(tempfile.TemporaryDirectory())
+        with (
+            patch.dict("os.environ", FIELD_LOG_ROOT=empty),
+            patch.object(app.state, "initialized", False, create=True),
+            patch.object(app.state, "mount_error", None, create=True),
+        ):
+            self.assertFalse(setup_local())
+            client = self.client
+            self.assertEqual(client.get("/api/health").status_code, 503)
+            self.assertIn("不匹配", client.get("/api/storage").json()["mount_error"])
+            self.assertEqual(client.get("/api/batches/" + bid).status_code, 200)
+            self.assertEqual(client.post("/api/batches").status_code, 503)
+            self.assertFalse(deletion.status()["batches"])
+            with patch.dict("os.environ", FIELD_LOG_ROOT=str(directory)):
+                self.assertTrue(setup_local())
+                self.assertEqual(client.get("/api/health").status_code, 200)
+        self.assertEqual(next((directory / "incoming").iterdir()).read_bytes(), b"keep")
+
+    def test_slow_segment_merge_allows_new_deletions(self):
+        response = self.client.post(
+            "/api/batches",
+            data={"project": next(iter(s.projects()))},
+            files={"files": ("remove.log", b"remove")},
+        )
+        bid = response.raise_for_status().json()["id"]
+        with s.database() as db:
+            reclaim.schedule(db)
+        started = threading.Event()
+        release = threading.Event()
+
+        def request(method, path, **kwargs):
+            if "_forcemerge" in path:
+                started.set()
+                release.wait(5)
+            return {"_all": {"total": {"docs": {"deleted": 10}}}}
+
+        with (
+            patch.object(index, "request", side_effect=request),
+            patch.object(reclaim, "rewrite_bytes", return_value=100),
+            patch.object(
+                storage, "search_disks", return_value=[("检索磁盘", 5000, 2000)]
+            ),
+            patch.object(reclaim, "_merge", None),
+        ):
+            reclaim.run()
+            try:
+                self.assertTrue(started.wait(2))
+                deletion.delete_batch(bid)
+                self.assertEqual(self.client.get("/api/batches").json(), [])
+                self.assertTrue(reclaim._merge.is_alive())
+            finally:
+                release.set()
+                reclaim._merge.join(2)
+
+    def test_enospc_aborts_entire_preview_with_507(self):
+        with patch.object(
+            archive.Scan, "copy", side_effect=OSError(errno.ENOSPC, "full")
+        ):
+            response = self.client.post(
+                "/api/batches",
+                data={"project": next(iter(s.projects()))},
+                files={"files": ("a.log", b"x")},
+            )
+        self.assertEqual(response.status_code, 507)
+        self.assertFalse(list((s.DATA / "incoming").iterdir()))
+        self.assertEqual(self.client.get("/api/batches").json(), [])
+
+    def test_failed_ledger_writes_and_missing_search_are_not_healthy(self):
+        error = sqlite3.OperationalError("database or disk is full")
+        error.sqlite_errorcode = sqlite3.SQLITE_FULL
+        with patch.object(s, "database", side_effect=error):
+            self.assertEqual(self.client.get("/api/health").status_code, 503)
+            self.assertEqual(self.client.delete("/api/batches/a").status_code, 507)
+        with patch.object(index, "request", side_effect=RuntimeError("unavailable")):
+            self.assertEqual(self.client.get("/api/health").status_code, 503)
+            self.assertEqual(self.client.get("/api/batches").status_code, 200)
+
+    def test_svn_stops_new_exports_but_keeps_cached_revisions(self):
+        project = next(iter(s.projects()))
+
+        def export(args, **kwargs):
+            path = Path(args[-1])
+            path.mkdir()
+            (path / "source.cpp").write_bytes(b"cached")
+            return SimpleNamespace(returncode=0)
+
+        with (
+            patch.object(
+                s,
+                "projects",
+                return_value={project: {"sources": {"m": "file:///test"}}},
+            ),
+            patch.object(source, "export_revision", side_effect=export) as runner,
+        ):
+            cached = source.source_tree(project, "m", "1")
+            self.disk.free = 5000
+            self.assertEqual(source.source_tree(project, "m", "1"), cached)
+            with self.assertRaisesRegex(ValueError, "磁盘"):
+                source.source_tree(project, "m", "2")
+            self.assertEqual(runner.call_count, 1)
+            self.assertEqual(storage.project_usage()["svn"], 6)
 
     def test_upload_pauses_at_stop_threshold_and_recovers(self):
         def status():

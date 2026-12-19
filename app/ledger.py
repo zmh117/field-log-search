@@ -7,7 +7,7 @@ from bisect import bisect_left, bisect_right
 from itertools import groupby
 from pathlib import Path
 
-from . import archive, index, log_names, mes, projects, reclaim
+from . import archive, index, log_files, log_names, mes, projects, reclaim, storage
 from . import settings as s
 
 HEAD = re.compile(
@@ -68,6 +68,8 @@ def describe(path, candidates):
                 break
             while pos < version["size"]:
                 block = f.read(min(1048576, version["size"] - pos))
+                if not block:
+                    raise ValueError("暂存文件已被截断，请重新上传")
                 h.update(block)
                 pos += len(block)
             if h.hexdigest() == version["digest"]:
@@ -241,6 +243,7 @@ def ingest(db, row, path, at, seq=1):
         "id": vid,
     }
     if size > begin:
+        storage.ensure_room(log_files.root() / "pieces", size - begin)
         existing.append(piece)
     last_line = 0
     warnings = set()
@@ -337,11 +340,19 @@ def ingest(db, row, path, at, seq=1):
     index.bulk(ops())
     if size > begin:
         # A failed bulk write must not leave a second copy of a queued file.
-        target = s.DATA / "pieces" / vid
-        with path.open("rb") as f, target.with_suffix(".tmp").open("wb") as out:
-            f.seek(begin)
-            shutil.copyfileobj(f, out)
-        target.with_suffix(".tmp").replace(target)
+        target = log_files.root() / "pieces" / vid
+        temp = target.with_suffix(".tmp")
+        try:
+            with (
+                storage.reserve(target.parent, size - begin),
+                path.open("rb") as f,
+                temp.open("wb") as out,
+            ):
+                f.seek(begin)
+                shutil.copyfileobj(f, out)
+            temp.replace(target)
+        finally:
+            temp.unlink(missing_ok=True)
         db.execute(
             "INSERT INTO pieces VALUES(:gen,:start,:stop,:line,:expiry,:id)", piece
         )
@@ -360,8 +371,11 @@ def synchronize():
     with s.database() as db:
         state = db.execute("SELECT * FROM publication").fetchone()
         if state["preparing"]:
-            index.rollback(state["preparing"])
-            db.execute("UPDATE publication SET preparing=0")
+            if index.read_only():
+                raise storage.InsufficientSpace("等待索引解除只读后回滚未完成的导入")
+            if index.rollback(state["preparing"]):
+                reclaim.schedule(db)
+            db.execute("UPDATE publication SET preparing=0,preparing_file=NULL")
         if state["published"] != state["committed"]:
             for row in db.execute("""SELECT f.batch,f.tags,v.gen,v.size FROM files f
                   JOIN versions v ON f.version=v.id WHERE f.status='publishing' AND f.kind IN ('追加','重复')"""):
@@ -409,14 +423,15 @@ def work_one(can_start=None):
             return False
         # The capacity check does network I/O. Honor deletions submitted during it.
         claimed = db.execute(
-            """UPDATE publication SET preparing=committed+1
+            """UPDATE publication SET preparing=committed+1,preparing_file=?
                WHERE NOT EXISTS (SELECT 1 FROM cleanup_batches)
-               RETURNING preparing"""
+               RETURNING preparing""",
+            (row["id"],),
         ).fetchone()
         if not claimed:
             return False
         seq = claimed[0]
-    path = s.DATA / "incoming" / row["id"]
+    path = log_files.path("incoming", row["id"])
     try:
         with s.database() as db:
             at = s.now()
@@ -434,15 +449,28 @@ def work_one(can_start=None):
                 "UPDATE files SET status='publishing',version=?,kind=?,note=?,error='' WHERE id=?",
                 (vid, kind, note, row["id"]),
             )
-            db.execute("UPDATE publication SET committed=?,preparing=0", (seq,))
+            db.execute(
+                "UPDATE publication SET committed=?,preparing=0,preparing_file=NULL",
+                (seq,),
+            )
     except Exception as exc:
+        paused = isinstance(exc, storage.InsufficientSpace) or s.disk_full(exc)
+        cleanup_pieces()
         with s.database() as db:
-            status = "queued" if isinstance(exc, InterruptedError) else "failed"
+            status = (
+                "queued" if paused or isinstance(exc, InterruptedError) else "failed"
+            )
             db.execute(
                 "UPDATE files SET status=?,error=? WHERE id=?",
-                (status, str(exc)[:1000], row["id"]),
+                (
+                    status,
+                    "磁盘空间不足，等待释放空间后重试" if paused else str(exc)[:1000],
+                    row["id"],
+                ),
             )
         synchronize()
+        if paused:
+            raise storage.InsufficientSpace("磁盘空间不足，等待释放空间后重试") from exc
         return True
     synchronize()
     path.unlink(missing_ok=True)
@@ -500,7 +528,7 @@ def read_raw(version, line=1, count=20, offset=None, at=None, *, byte_limit=None
         if pos == p["start"]:
             n = p["line"]
         try:
-            stream = (s.DATA / "pieces" / p["id"]).open("rb")
+            stream = log_files.path("pieces", p["id"]).open("rb")
         except FileNotFoundError:
             raise LookupError("原文已清理或过期") from None
         with stream as f:
@@ -541,17 +569,24 @@ def read_raw(version, line=1, count=20, offset=None, at=None, *, byte_limit=None
     }
 
 
-def cleanup(at=None):
-    stamp = (at or s.now()).timestamp()
+def cleanup_pieces():
     with s.database() as db:
-        for p in db.execute("SELECT id FROM pieces WHERE expiry<=?", (stamp,)):
-            (s.DATA / "pieces" / p[0]).unlink(missing_ok=True)
         # Files prepared by an interrupted transaction may have no committed manifest.
-        for path in (s.DATA / "pieces").iterdir():
+        for path in log_files.entries("pieces"):
+            if not re.fullmatch(r"[a-f0-9]{64}(\.tmp)?", path.name):
+                continue
             if not db.execute(
                 "SELECT 1 FROM pieces WHERE id=?", (path.name,)
             ).fetchone():
                 path.unlink(missing_ok=True)
+
+
+def cleanup(at=None):
+    stamp = (at or s.now()).timestamp()
+    cleanup_pieces()
+    with s.database() as db:
+        for p in db.execute("SELECT id FROM pieces WHERE expiry<=?", (stamp,)):
+            log_files.path("pieces", p[0]).unlink(missing_ok=True)
         cutoff = stamp - s.KEEP * 86400
         db.execute("DELETE FROM archive_manifests WHERE created<?", (cutoff,))
         db.execute(
@@ -559,6 +594,8 @@ def cleanup(at=None):
             (cutoff,),
         )
     archive.cleanup_inputs()
+    if index.read_only():
+        return
     removed = index.request(
         "POST",
         "/" + index.INDEX + "/_delete_by_query?conflicts=proceed&refresh=true",

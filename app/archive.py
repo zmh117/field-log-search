@@ -7,14 +7,14 @@ import tarfile
 import tempfile
 import zipfile
 import zlib
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import PurePosixPath
 
 from pydantic import BaseModel, ByteSize, NonNegativeInt, PositiveInt
 
-from . import log_names, projects, settings as s, storage
+from . import log_files, log_names, projects, settings as s, storage
 
 
 ARCHIVES = (".zip", ".tar", ".tar.gz", ".tgz")
@@ -159,7 +159,7 @@ class Scan:
     def __init__(self, db, project, *, wanted=None):
         self.db = db
         self.project = project
-        self.incoming = s.DATA / "incoming"
+        self.incoming = log_files.root() / "incoming"
         self.entries = self.declared = self.expanded = 0
         self.rows = []
         self.staged = []
@@ -193,12 +193,12 @@ class Scan:
             raise ValueError("归档成员长度与声明不一致")
         return h.hexdigest()
 
+    @contextmanager
     def output(self, name, size):
-        storage.ensure_room(self.incoming, size)
         path = self.incoming / name
-        stream = path.open("xb")
-        self.staged.append(path)
-        return stream
+        with storage.reserve(self.incoming, size), path.open("xb") as stream:
+            self.staged.append(path)
+            yield stream
 
     def discard(self, rows=0, staged=0, candidates=0, inputs=0):
         for path in self.staged[staged:]:
@@ -296,12 +296,17 @@ class Scan:
                     stream.seek(0)
                     return self.unpack(name, stream, depth, size, digest)
                 # TAR members cannot seek. Nested ZIPs need random access.
-                storage.ensure_room(self.incoming, size)
                 with tempfile.TemporaryFile(dir=self.incoming) as inner:
-                    digest = self.copy(stream, inner, size)
+                    with storage.reserve(self.incoming, size):
+                        digest = self.copy(stream, inner, size)
+                        inner.flush()
                     inner.seek(0)
                     return self.unpack(name, inner, depth, size, digest)
         except ARCHIVE_ERRORS as exc:
+            if s.disk_full(exc):
+                raise storage.InsufficientSpace(
+                    "暂存空间不足，已取消本次上传，请先清理日志。"
+                ) from exc
             if self.wanted is not None or (isinstance(exc, BatchLimit) and depth > 1):
                 raise
             self.discard(*checkpoint)
@@ -366,7 +371,7 @@ def materialize(rows, wanted):
     """Verify the original pack and the saved positions of all retained files."""
     pack = rows[0]
     scan = Scan(None, pack["project"], wanted=wanted)
-    source = scan.incoming / (pack["pack_id"] + ".pack")
+    source = log_files.path("incoming", pack["pack_id"] + ".pack")
     try:
         with source.open("rb") as stream:
             size = stream.seek(0, 2)
@@ -402,6 +407,8 @@ def materialize(rows, wanted):
     except FileNotFoundError as exc:
         raise ValueError("暂存包缺失，请重新上传") from exc
     except ARCHIVE_ERRORS as exc:
+        if s.disk_full(exc):
+            raise storage.InsufficientSpace("暂存空间不足，已暂停解压。") from exc
         raise ValueError(f"无法提取暂存包，请重试或重新上传。{exc}") from exc
     finally:
         scan.discard()
@@ -415,13 +422,13 @@ def release_pack(db, pack_id, *, startup=False):
         (pack_id,),
     ).fetchone()[0]
     if pending == 0 or (startup and pending is None):
-        (s.DATA / "incoming" / (pack_id + ".pack")).unlink(missing_ok=True)
+        log_files.path("incoming", pack_id + ".pack").unlink(missing_ok=True)
 
 
 def cleanup_inputs(*, startup=False):
     """Only the startup pass, before accepting uploads, can remove orphan inputs."""
     with s.database() as db:
-        for path in (s.DATA / "incoming").iterdir():
+        for path in log_files.entries("incoming"):
             if re.fullmatch(r"[0-9a-f]{32}\.pack", path.name):
                 release_pack(db, path.stem, startup=startup)
                 continue

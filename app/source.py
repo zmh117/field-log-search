@@ -5,9 +5,41 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
 from hashlib import sha256
 from pathlib import Path
-from . import projects, settings as s
+from . import projects, settings as s, storage
+
+
+def check_export_space():
+    try:
+        storage.ensure_room(s.DATA, 0)
+    except storage.InsufficientSpace:
+        raise ValueError(
+            "磁盘空间不足，已暂停获取新的 SVN 修订，仍可查询已缓存的修订"
+        ) from None
+
+
+def export_revision(command):
+    deadline = time.monotonic() + 300
+    with subprocess.Popen(
+        command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    ) as proc:
+        try:
+            while proc.poll() is None:
+                check_export_space()
+                if time.monotonic() >= deadline:
+                    raise ValueError("获取指定 SVN 修订超时，请核对网络后重试")
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
+            check_export_space()
+            if proc.returncode:
+                raise ValueError("指定 SVN 修订无法取得，请核对仓库、修订与只读凭据")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
 
 
 def source_tree(project, source, revision):
@@ -23,6 +55,10 @@ def source_tree(project, source, revision):
     url = sources[source].rstrip("/")
     key = sha256(url.encode()).hexdigest()[:24]
     dest = s.DATA / "svn" / (key + "-r" + str(revision))
+    info = {"project": project, "source": source, "revision": str(revision)}
+    if dest.is_dir():
+        return dest, info
+    check_export_space()
     with (dest.parent / (dest.name + ".lock")).open("a") as guard:
         fcntl.flock(guard, fcntl.LOCK_EX)
         if not dest.exists():
@@ -42,18 +78,9 @@ def source_tree(project, source, revision):
                     url + "@" + str(revision),
                     str(checkout),
                 ]
-                try:
-                    result = subprocess.run(command, capture_output=True, timeout=300)
-                except subprocess.TimeoutExpired:
-                    raise ValueError(
-                        "获取指定 SVN 修订超时，请核对网络后重试"
-                    ) from None
-                if result.returncode:
-                    raise ValueError(
-                        "指定 SVN 修订无法取得，请核对仓库、修订与只读凭据"
-                    )
+                export_revision(command)
                 checkout.rename(dest)
-    return dest, {"project": project, "source": source, "revision": str(revision)}
+    return dest, info
 
 
 def relative(root, path):

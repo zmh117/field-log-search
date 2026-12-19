@@ -3,6 +3,7 @@
 .git
 .codex
 logs
+field-files
 现场日志
 **/__pycache__
 **/.DS_Store

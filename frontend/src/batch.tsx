@@ -417,7 +417,7 @@ export function BatchPage({
                 >
                   {batch.deleting_all || f.deleting
                     ? "清理中"
-                    : f.status === "queued" && storage.paused
+                    : f.status === "queued" && (storage.paused || f.error)
                       ? "已暂停"
                       : f.kind || state[f.status]}
                 </Badge>

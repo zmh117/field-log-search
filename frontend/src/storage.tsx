@@ -10,7 +10,18 @@ type Capacity = {
   available_bytes: number;
   stop_percent: number;
   index_read_only: boolean;
-  usage: { raw: number; staged: number; index: number | null; ledger: number };
+  index_missing: boolean;
+  ledger_unavailable?: boolean;
+  mount_error?: string;
+  host_directory?: string;
+  usage: {
+    raw: number;
+    staged: number;
+    index: number | null;
+    ledger: number;
+    svn: number;
+    reserve: number;
+  } | null;
   index_reclaim: "pending" | "needs_space" | null;
 };
 
@@ -39,7 +50,7 @@ export function useStorage() {
   useEffect(() => {
     const timer = setInterval(
       refresh,
-      state?.index_reclaim || state?.level === "blocked" ? 5000 : 30000,
+      !state || state.index_reclaim || state.level === "blocked" ? 5000 : 30000,
     );
     return () => clearInterval(timer);
   }, [refresh, state?.index_reclaim, state?.level]);
@@ -80,16 +91,30 @@ export function StorageNotice({
       {fileSize(state.available_bytes)}（含其他服务占用）
     </span>
   );
-  const breakdown = state?.usage && (
+  const breakdown = state && (
     <div className="flex w-full flex-wrap gap-x-4 gap-y-1 text-sm tabular-nums">
-      <b>本项目</b>
-      <span>日志原文 {fileSize(state.usage.raw)}</span>
-      <span>上传暂存 {fileSize(state.usage.staged)}</span>
-      <span>
-        日志索引{" "}
-        {state.usage.index === null ? "暂不可用" : fileSize(state.usage.index)}
-      </span>
-      <span>导入账本 {fileSize(state.usage.ledger)}</span>
+      {state.usage && (
+        <>
+          <b>本项目</b>
+          <span>日志原文 {fileSize(state.usage.raw)}</span>
+          <span>上传暂存 {fileSize(state.usage.staged)}</span>
+          <span>
+            日志索引{" "}
+            {state.usage.index === null
+              ? "暂不可用"
+              : fileSize(state.usage.index)}
+          </span>
+          <span>导入账本 {fileSize(state.usage.ledger)}</span>
+          <span>SVN 缓存 {fileSize(state.usage.svn)}</span>
+          <span>应急预留 {fileSize(state.usage.reserve)}</span>
+        </>
+      )}
+      {state.host_directory && (
+        <span className="w-full break-all">
+          宿主机文件清单 <code>{state.host_directory}/清单.tsv</code>
+          {!state.mount_error && "。直接删除同一路径的文件会影响所有共用批次。"}
+        </span>
+      )}
     </div>
   );
   const reclaim = state?.index_reclaim && (
@@ -122,21 +147,33 @@ export function StorageNotice({
         <h2>
           {!state
             ? "无法获取磁盘容量，已暂停上传"
-            : state.index_read_only
-              ? "索引暂时只读，已暂停上传和导入"
-              : paused
-                ? "磁盘空间不足，已暂停上传和导入"
-                : "磁盘空间即将不足"}
+            : state.mount_error
+              ? state.mount_error
+              : state.ledger_unavailable
+                ? "磁盘已满，导入账本暂不可用"
+                : state.index_missing
+                  ? "等待日志索引重建，已暂停上传和导入"
+                  : state.index_read_only
+                    ? "索引暂时只读，已暂停上传和导入"
+                    : paused
+                      ? "磁盘空间不足，已暂停上传和导入"
+                      : "磁盘空间即将不足"}
         </h2>
         <p className="mt-1 text-sm leading-6">
           {usage}
           {!state
-            ? "仍可删除文件。请检查服务连接并刷新容量。"
-            : state.index_read_only
-              ? "。仍可删除文件，索引恢复写入后会自动完成清理。"
-              : paused
-                ? `。仍可删除文件或整批日志，用量低于 ${state.stop_percent}% 后自动恢复导入。`
-                : `。达到 ${state.stop_percent}% 时将暂停上传和导入，可删除文件或整批日志。`}
+            ? "可尝试清理日志。请检查服务连接并刷新容量。"
+            : state.mount_error
+              ? "。暂停导入和清理，请恢复原日志目录及 .field-log-id 文件。"
+              : state.ledger_unavailable
+                ? "。请先在宿主机释放空间，恢复后会自动重试。"
+                : state.index_missing
+                  ? "。仍可清理文件，后台会自动重试创建索引。"
+                  : state.index_read_only
+                    ? "。仍可删除文件，索引恢复写入后会自动完成清理。"
+                    : paused
+                      ? `。仍可删除文件或整批日志，用量低于 ${state.stop_percent}% 后自动恢复导入。`
+                      : `。达到 ${state.stop_percent}% 时将暂停上传和导入，可删除文件或整批日志。`}
         </p>
         {breakdown}
         {reclaim}

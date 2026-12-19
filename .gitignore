@@ -5,6 +5,7 @@ __pycache__/
 .env
 *.pyc
 /logs/
+/field-files/
 /现场日志/
 .DS_Store
 

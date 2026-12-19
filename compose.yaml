@@ -41,7 +41,7 @@ services:
       timeout: 5s
       retries: 30
     depends_on:
-      search: { condition: service_healthy }
+      search: { condition: service_started }
     restart: unless-stopped
   app:
     image: field-log-search-app:mvp
@@ -49,6 +49,8 @@ services:
     environment:
       SEARCH_URL: http://search:9200
       FIELD_DATA: /data
+      FIELD_LOG_ROOT: /log-files
+      FIELD_LOG_DIR: ${FIELD_LOG_DIR:-./field-files}
       FIELD_BIND: ${FIELD_BIND:-127.0.0.1}
       MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
       RETENTION_DAYS: ${RETENTION_DAYS:-90}
@@ -60,9 +62,10 @@ services:
       DASH_URL: http://dashboards:5601/dashboards
     volumes:
       - app-data:/data
+      - ${FIELD_LOG_DIR:-./field-files}:/log-files
       - ./config:/srv/field/config:ro
     depends_on:
-      search: { condition: service_healthy }
+      search: { condition: service_started }
     healthcheck:
       test:
         [

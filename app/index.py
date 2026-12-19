@@ -55,7 +55,7 @@ def publish(seq):
 
 def rollback(seq):
     request("POST", "/" + INDEX + "/_refresh")
-    request(
+    removed = request(
         "POST",
         "/" + INDEX + "/_delete_by_query?refresh=true",
         json={"query": {"term": {"introduced": seq}}},
@@ -71,6 +71,7 @@ def rollback(seq):
             },
         },
     )
+    return removed.get("deleted", 0)
 
 
 def supersede(gen, start, seq):
@@ -180,9 +181,12 @@ def initialize():
 
 
 def bulk(operations):
+    from . import storage
+
     buffer = bytearray()
 
     def flush():
+        storage.check_bulk(len(buffer))
         result = request(
             "POST",
             "/_bulk",
@@ -390,7 +394,15 @@ def search(
     }
     if after:
         body["search_after"] = after
-    found = request("POST", "/" + ALIAS + "/_search", json=body)["hits"]
+    try:
+        found = request("POST", "/" + ALIAS + "/_search", json=body)["hits"]
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code != 404:
+            raise
+        with s.database() as db:
+            if db.execute("SELECT 1 FROM versions LIMIT 1").fetchone():
+                raise
+        return {"total": 0, "hits": [], "next": None}
     hits = []
     used = 0
     tags = set(requested_tags(filters))
