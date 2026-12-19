@@ -108,11 +108,17 @@ class IndexIntegration(unittest.TestCase):
         kept = self.stage(b"keep\n", shop="another")
         for _ in range(3):
             self.assertTrue(ledger.work_one())
-        with patch.object(index, "request", side_effect=AssertionError("request must only queue")):
-            self.assertEqual(client.post("/api/cleanup", json={"ids": ids}).status_code, 202)
+        with patch.object(
+            index, "request", side_effect=AssertionError("request must only queue")
+        ):
+            self.assertEqual(
+                client.post("/api/cleanup", json={"ids": ids}).status_code, 202
+            )
             self.assertCountEqual(client.get("/api/cleanup").json()["batches"], ids)
         s.setup()
-        with patch.object(deletion, "restore_shared", side_effect=AssertionError("redundant rewrite")):
+        with patch.object(
+            deletion, "restore_shared", side_effect=AssertionError("redundant rewrite")
+        ):
             deletion.resume()
         self.assertEqual(index.search()["total"], 1)
         self.assertEqual(index.search()["hits"][0]["batch_id"], kept)
@@ -120,7 +126,9 @@ class IndexIntegration(unittest.TestCase):
         client.delete("/api/batches/" + kept).raise_for_status()
         with patch.object(index, "request", wraps=index.request) as requests:
             deletion.resume()
-        self.assertFalse(any("_delete_by_query" in c.args[1] for c in requests.call_args_list))
+        self.assertFalse(
+            any("_delete_by_query" in c.args[1] for c in requests.call_args_list)
+        )
         self.assertEqual(index.search()["total"], 0)
         self.assertFalse(list((s.DATA / "pieces").iterdir()))
         self.stage(b"new log\n")
@@ -142,6 +150,7 @@ class IndexIntegration(unittest.TestCase):
         deletion.delete_batch(first)
         self.assertEqual(index.search(["extra line"])["total"], 1)
         self.assertEqual(ledger.read_raw(suffix)["text"], extended.decode())
+
         with patch.object(deletion, "restore_shared", side_effect=RuntimeError("中断")):
             with self.assertRaisesRegex(RuntimeError, "中断"):
                 deletion.delete_batch(added)
@@ -157,6 +166,135 @@ class IndexIntegration(unittest.TestCase):
         self.assertEqual(self.status(again)["kind"], "追加")
         self.assertEqual(index.search()["total"], 2)
         self.assertEqual(ledger.read_raw(suffix)["text"], extended.decode())
+
+    def test_cleanup_is_accepted_while_bulk_indexing_is_in_progress(self):
+        from threading import Event
+
+        bid = self.stage(b"currently indexing\n")
+        queued = self.stage(b"do not index\n")
+        writing = Event()
+        release = Event()
+        bulk = index.bulk
+
+        def paused_bulk(ops):
+            bulk(ops)
+            writing.set()
+            if not release.wait(8):
+                raise TimeoutError("导入被阻塞")
+
+        with (
+            patch.object(index, "bulk", paused_bulk),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            task = pool.submit(ledger.work_one)
+            try:
+                self.assertTrue(writing.wait(5))
+                request = pool.submit(
+                    deletion.enqueue, [bid, queued], cancel_pending=True
+                )
+                request.result(timeout=2)
+            finally:
+                release.set()
+            self.assertTrue(task.result(timeout=5))
+        self.assertEqual(self.status(bid)["status"], "done")
+        self.assertFalse(ledger.work_one())
+        deletion.resume()
+        self.assertFalse(ledger.list_batches()["batches"])
+        self.assertEqual(index.search()["total"], 0)
+
+    def test_cleanup_requested_during_disk_check_preempts_import(self):
+        bid = self.stage(b"cancel while checking capacity\n")
+
+        def checking():
+            deletion.enqueue([bid], cancel_pending=True)
+            return True
+
+        self.assertFalse(ledger.work_one(can_start=checking))
+        self.assertEqual(self.status(bid)["status"], "queued")
+        deletion.resume()
+        self.assertFalse(list((s.DATA / "incoming").iterdir()))
+        self.assertEqual(index.search()["total"], 0)
+
+    def test_cleanup_while_index_is_read_only(self):
+        from fastapi.testclient import TestClient
+        from app.main import app
+        from app import storage
+
+        client = TestClient(app)
+        self.addCleanup(client.close)
+        first = self.stage(b"remove\n")
+        second = self.stage(b"keep\n", shop="other")
+        ledger.work_one()
+        ledger.work_one()
+        queued = self.stage(b"waiting\n")
+        target = self.status(first)
+        path = s.DATA / "pieces" / target["version"]
+        lock = "/" + index.INDEX + "/_settings"
+        index.request("PUT", lock, json={"index.blocks.read_only_allow_delete": True})
+        try:
+            self.assertTrue(index.read_only())
+            self.assertFalse(ledger.work_one(can_start=storage.can_import))
+            self.assertEqual(self.status(queued)["status"], "queued")
+            with patch("app.storage.status", return_value={"level": "blocked"}):
+                url = "/api/batches/" + first + "/files/" + target["id"]
+                self.assertEqual(client.delete(url).status_code, 202)
+                self.assertEqual(client.get("/api/batches").status_code, 200)
+                with self.assertRaises(deletion.BatchBusy):
+                    deletion.resume()
+            self.assertFalse(path.exists())
+            self.assertEqual(deletion.status()["phase"], "blocked")
+            self.assertEqual(
+                ledger.read_raw(self.status(second)["version"])["text"], "keep\n"
+            )
+            self.assertEqual(
+                client.delete(f"/api/batches/{queued}?cancel_pending=true").status_code,
+                202,
+            )
+            staged = s.DATA / "incoming" / self.status(queued)["id"]
+            with self.assertRaises(deletion.BatchBusy):
+                deletion.resume()
+            self.assertFalse(staged.exists())
+            self.assertEqual(client.get("/api/batches/" + queued).status_code, 404)
+        finally:
+            index.request(
+                "PUT", lock, json={"index.blocks.read_only_allow_delete": None}
+            )
+        s.setup()
+        deletion.resume()
+        self.assertEqual(index.search()["total"], 1)
+        self.assertEqual(index.search()["hits"][0]["batch_id"], second)
+        self.assertEqual(deletion.status()["batches"], [])
+
+    def test_cleanup_can_empty_a_flood_blocked_log_index_before_publication(self):
+        bid = self.stage(b"last log\n")
+        with patch.object(index, "publish", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                ledger.work_one()
+        self.assertEqual(self.status(bid)["status"], "publishing")
+        index.request(
+            "PUT",
+            "/" + index.INDEX + "/_settings",
+            json={"index.blocks.read_only_allow_delete": True},
+        )
+        deletion.enqueue([bid], cancel_pending=True)
+        deletion.resume()
+        self.assertFalse(deletion.status()["batches"])
+        self.assertEqual(index.search()["total"], 0)
+        self.assertFalse(list((s.DATA / "pieces").iterdir()))
+        self.stage(b"next log\n")
+        ledger.work_one()
+        self.assertEqual(index.search(["next log"])["total"], 1)
+
+    def test_cleanup_never_drops_an_untracked_document(self):
+        bid = self.stage(b"remove\n")
+        ledger.work_one()
+        path = "/" + index.INDEX
+        index.request(
+            "PUT", path + "/_doc/untracked?refresh=true", json={"version": "outside"}
+        )
+        deletion.delete_batch(bid)
+        self.assertEqual(index.request("GET", path + "/_count")["count"], 1)
+        self.assertTrue(index.request("GET", path + "/_doc/untracked")["found"])
 
     def test_delete_reclaims_disk_from_partially_deleted_segments(self):
         from app import deletion, reclaim

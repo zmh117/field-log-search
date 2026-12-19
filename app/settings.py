@@ -102,6 +102,11 @@ def setup():
           CREATE INDEX IF NOT EXISTS files_batch ON files(batch);
           CREATE INDEX IF NOT EXISTS files_status ON files(status);
           CREATE INDEX IF NOT EXISTS files_version ON files(version);
+          CREATE TABLE IF NOT EXISTS file_deletions(
+            file_id TEXT PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE);
+          CREATE VIEW IF NOT EXISTS cleanup_batches AS
+            SELECT batch FROM batch_deletions
+            UNION SELECT f.batch FROM file_deletions d JOIN files f ON f.id=d.file_id;
           CREATE TABLE IF NOT EXISTS archive_manifests(
             project TEXT, format TEXT, size INTEGER, digest TEXT, rules INTEGER,
             payload TEXT NOT NULL, checksum TEXT NOT NULL, created REAL NOT NULL,

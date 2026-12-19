@@ -16,6 +16,7 @@ class SharedProjects(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.enterContext(patch.object(s, "DATA", Path(temp.name)))
         self.enterContext(patch("app.storage.search_disks", return_value=[]))
+        self.enterContext(patch("app.index.read_only", return_value=False))
         self.enterContext(
             patch.object(
                 s,

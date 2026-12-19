@@ -363,7 +363,7 @@ def preview(files, project):
 
 
 def materialize(rows, wanted):
-    """Replay one hit from this delivery. Verify the entire ordered list before publishing files."""
+    """Verify the original pack and the saved positions of all retained files."""
     pack = rows[0]
     scan = Scan(None, pack["project"], wanted=wanted)
     source = scan.incoming / (pack["pack_id"] + ".pack")
@@ -383,14 +383,22 @@ def materialize(rows, wanted):
                 raise ValueError("暂存包校验失败")
             stream.seek(0)
             scan.unpack(pack["name"], stream, pack["depth"], size, digest)
-        if len(scan.rows) != len(rows) or any(
-            (i, r.path, r.size, r.digest)
-            != (item["position"], item["path"], item["size"], item["log_digest"])
-            for i, (r, item) in enumerate(zip(scan.rows, rows))
-        ):
-            raise ValueError("暂存包内容与预览不一致")
-        for i in wanted:
-            (scan.incoming / scan.rows[i].id).replace(scan.incoming / rows[i]["id"])
+        # Single-file cleanup can leave gaps in the original archive positions.
+        for item in rows:
+            i = item["position"]
+            if not 0 <= i < len(scan.rows):
+                raise ValueError("暂存包内容与预览不一致")
+            r = scan.rows[i]
+            if (r.path, r.size, r.digest) != (
+                item["path"],
+                item["size"],
+                item["log_digest"],
+            ):
+                raise ValueError("暂存包内容与预览不一致")
+        for item in rows:
+            i = item["position"]
+            if i in wanted:
+                (scan.incoming / scan.rows[i].id).replace(scan.incoming / item["id"])
     except FileNotFoundError as exc:
         raise ValueError("暂存包缺失，请重新上传") from exc
     except ARCHIVE_ERRORS as exc:

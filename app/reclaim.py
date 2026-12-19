@@ -1,6 +1,22 @@
 """Coalesce index cleanup requests and run them on the idle log writer."""
 
+import shutil
+
 from . import index, settings as s, storage
+
+
+def compact_ledger():
+    # Only rebuild a substantially empty ledger, with room for a temporary copy.
+    with s.database() as db:
+        page = db.execute("PRAGMA page_size").fetchone()[0]
+        unused = db.execute("PRAGMA freelist_count").fetchone()[0] * page
+        total = db.execute("PRAGMA page_count").fetchone()[0] * page
+        if unused < 8 * 1024**2 or unused * 4 < total:
+            return
+        if shutil.disk_usage(s.DATA).free < 2 * total + 8 * 1024**2:
+            return
+        db.execute("VACUUM")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
 
 def schedule(db):
@@ -30,7 +46,7 @@ def rewrite_bytes():
 
 
 def run():
-    if not pending():
+    if not pending() or index.read_only():
         return
     path = "/" + index.INDEX
     index.request("POST", path + "/_flush?wait_if_ongoing=true")

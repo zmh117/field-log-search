@@ -124,7 +124,7 @@ function App() {
         {view === "history" ? (
           <>
             <Title>导入记录</Title>
-            <HistoryList refreshStorage={storage.refresh} />
+            <HistoryList paused={storage.paused} refreshStorage={storage.refresh} />
           </>
         ) : view === "detail" ? (
           <BatchPage

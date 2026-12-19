@@ -9,6 +9,8 @@ type Capacity = {
   used_percent: number;
   available_bytes: number;
   stop_percent: number;
+  index_read_only: boolean;
+  usage: { raw: number; staged: number; index: number | null; ledger: number };
   index_reclaim: "pending" | "needs_space" | null;
 };
 
@@ -31,13 +33,16 @@ export function useStorage() {
   }, []);
   useEffect(() => {
     void refresh();
-    const timer = setInterval(refresh, 30000);
     window.addEventListener("focus", refresh);
-    return () => {
-      clearInterval(timer);
-      window.removeEventListener("focus", refresh);
-    };
+    return () => window.removeEventListener("focus", refresh);
   }, [refresh]);
+  useEffect(() => {
+    const timer = setInterval(
+      refresh,
+      state?.index_reclaim || state?.level === "blocked" ? 5000 : 30000,
+    );
+    return () => clearInterval(timer);
+  }, [refresh, state?.index_reclaim, state?.level]);
   async function submissionError(error: unknown) {
     if (error instanceof ApiError && error.status === 507) {
       const current = await refresh();
@@ -71,9 +76,21 @@ export function StorageNotice({
   if (state === undefined) return null;
   const usage = state && (
     <span className="tabular-nums">
-      {state.disk}已用 <b>{state.used_percent}%</b>，可用{" "}
-      {fileSize(state.available_bytes)}
+      {state.disk}总用量 <b>{state.used_percent}%</b>，可用{" "}
+      {fileSize(state.available_bytes)}（含其他服务占用）
     </span>
+  );
+  const breakdown = state?.usage && (
+    <div className="flex w-full flex-wrap gap-x-4 gap-y-1 text-sm tabular-nums">
+      <b>本项目</b>
+      <span>日志原文 {fileSize(state.usage.raw)}</span>
+      <span>上传暂存 {fileSize(state.usage.staged)}</span>
+      <span>
+        日志索引{" "}
+        {state.usage.index === null ? "暂不可用" : fileSize(state.usage.index)}
+      </span>
+      <span>导入账本 {fileSize(state.usage.ledger)}</span>
+    </div>
   );
   const reclaim = state?.index_reclaim && (
     <span role="status" className="block text-sm">
@@ -87,6 +104,11 @@ export function StorageNotice({
       <div className="mb-4 flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
         <HardDrive className="size-4" />
         {usage}
+        <Button size="sm" variant="ghost" onClick={refresh} disabled={checking}>
+          <RefreshCw className={checking ? "animate-spin" : ""} />
+          刷新容量
+        </Button>
+        {breakdown}
         {reclaim}
       </div>
     ) : null;
@@ -100,18 +122,23 @@ export function StorageNotice({
         <h2>
           {!state
             ? "无法获取磁盘容量，已暂停上传"
-            : paused
-              ? "磁盘空间不足，已暂停上传"
-              : "磁盘空间即将不足"}
+            : state.index_read_only
+              ? "索引暂时只读，已暂停上传和导入"
+              : paused
+                ? "磁盘空间不足，已暂停上传和导入"
+                : "磁盘空间即将不足"}
         </h2>
         <p className="mt-1 text-sm leading-6">
           {usage}
           {!state
-            ? "请检查服务连接并刷新容量。"
-            : paused
-              ? `。请清理旧日志，用量低于 ${state.stop_percent}% 后自动恢复上传和确认导入。`
-              : `。达到 ${state.stop_percent}% 时将暂停上传和确认导入，请及时清理旧日志。`}
+            ? "仍可删除文件。请检查服务连接并刷新容量。"
+            : state.index_read_only
+              ? "。仍可删除文件，索引恢复写入后会自动完成清理。"
+              : paused
+                ? `。仍可删除文件或整批日志，用量低于 ${state.stop_percent}% 后自动恢复导入。`
+                : `。达到 ${state.stop_percent}% 时将暂停上传和导入，可删除文件或整批日志。`}
         </p>
+        {breakdown}
         {reclaim}
       </div>
       <div className="flex items-center gap-2">

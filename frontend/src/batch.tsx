@@ -8,6 +8,7 @@ import {
   RefreshCw,
   Search,
   Tags,
+  Trash2,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -27,7 +28,7 @@ import {
 } from "@/lib/api";
 import { FieldsForm, ManageLabels, mergeFields, useCatalog } from "./labels";
 import { Busy, CopyId, Steps, Title, Warning } from "./shared";
-import { DeleteBatch } from "./delete-batch";
+import { cleanupText, DeleteDialog } from "./delete-batch";
 import type { StorageStatus } from "./storage";
 
 const state = {
@@ -143,6 +144,9 @@ export function BatchPage({
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [reload, setReload] = useState(0);
+  const [removing, setRemoving] = useState<LogFile | "all">();
+  const [cleaning, setCleaning] = useState(false);
+  const refreshStorage = storage.refresh;
   useEffect(() => {
     let cancelled = false,
       timer: number;
@@ -153,12 +157,20 @@ export function BatchPage({
         setBatch(b);
         setError("");
         setBusy(false);
-        if (b.files.some((f) => ["queued", "publishing"].includes(f.status)))
+        if (cleaning && !b.deleting) {
+          setCleaning(false);
+          void refreshStorage();
+        }
+        if (
+          b.deleting ||
+          b.files.some((f) => ["queued", "publishing"].includes(f.status))
+        )
           timer = window.setTimeout(poll, 1400);
       } catch (e) {
         if (!cancelled) {
           setError(message(e));
           if (e instanceof ApiError && e.status === 404) {
+            if (cleaning) location.replace("?page=history");
             setBatch(undefined);
             return;
           }
@@ -171,7 +183,7 @@ export function BatchPage({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [id, reload]);
+  }, [id, reload, cleaning, refreshStorage]);
   const drop = useCallback((omit: (fields: Fields) => Fields) => {
     setBulk(omit);
     setDefaults(omit);
@@ -213,7 +225,7 @@ export function BatchPage({
     setError("");
   }
   async function submit(retry = false, fileId = "") {
-    if (busy || storage.paused) return;
+    if (busy || storage.paused || batch?.deleting) return;
     try {
       setBusy(true);
       if (retry)
@@ -238,11 +250,36 @@ export function BatchPage({
   }
   return (
     <div>
+      {removing && (
+        <DeleteDialog
+          batches={[{ ...batch, files: files.length }]}
+          file={removing === "all" ? undefined : removing}
+          onClose={() => setRemoving(undefined)}
+          onQueued={() => {
+            if (removing === "all" || files.length === 1) {
+              location.replace("?page=history");
+              return;
+            }
+            setRemoving(undefined);
+            setCleaning(true);
+            setReload((n) => n + 1);
+            void refreshStorage();
+          }}
+        />
+      )}
       <Title
         back="?page=history"
         action={<Steps step={pending.length || running ? 1 : 2} />}
       >
-        {pending.length ? "预览确认" : running ? "正在导入" : "导入结果"}
+        {batch.deleting
+          ? "正在清理"
+          : pending.length
+            ? "预览确认"
+            : running
+              ? storage.paused
+                ? "导入已暂停"
+                : "正在导入"
+              : "导入结果"}
       </Title>
       <Card className="form-card">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -261,12 +298,19 @@ export function BatchPage({
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <DeleteBatch
-              batch={batch}
-              count={files.length}
-              disabled={busy || running}
-              onDeleted={() => location.replace("?page=history")}
-            />
+            <Button
+              variant="outline"
+              className="text-red-700 hover:bg-red-50"
+              disabled={!!batch.deleting_all}
+              onClick={() => setRemoving("all")}
+            >
+              <Trash2 />
+              {batch.deleting_all
+                ? "清理中"
+                : running
+                  ? "取消导入并删除整批"
+                  : "删除整批"}
+            </Button>
             {pending.length ? (
               <ManageLabels
                 catalog={catalog}
@@ -291,6 +335,14 @@ export function BatchPage({
           </p>
         )}
         <Warning text={error || catalog.error} />
+        {!!batch.deleting && (
+          <p
+            role="status"
+            className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900"
+          >
+            {cleanupText(batch.cleanup_phase)}
+          </p>
+        )}
         {pending.length > 1 && (
           <div className="space-y-4 rounded-xl border bg-muted/60 p-4">
             <h2>
@@ -363,8 +415,23 @@ export function BatchPage({
                           : "info")
                   }
                 >
-                  {f.kind || state[f.status]}
+                  {batch.deleting_all || f.deleting
+                    ? "清理中"
+                    : f.status === "queued" && storage.paused
+                      ? "已暂停"
+                      : f.kind || state[f.status]}
                 </Badge>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="text-red-700 hover:bg-red-50"
+                  disabled={!!(batch.deleting_all || f.deleting)}
+                  aria-label={"删除文件 " + f.path}
+                  onClick={() => setRemoving(f)}
+                >
+                  <Trash2 />
+                  删除文件
+                </Button>
               </div>
               {(f.instance || f.shop || f.tags.length > 0) && (
                 <p className="mt-2 break-all text-muted-foreground">
@@ -383,7 +450,7 @@ export function BatchPage({
                   size="sm"
                   className="mt-2"
                   variant="outline"
-                  disabled={busy || storage.paused}
+                  disabled={busy || storage.paused || !!batch.deleting}
                   onClick={() => submit(true, f.id)}
                 >
                   重试此文件
@@ -416,7 +483,7 @@ export function BatchPage({
               className="action"
               id="confirm"
               size="lg"
-              disabled={busy || storage.paused}
+              disabled={busy || storage.paused || !!batch.deleting}
               onClick={() => submit()}
             >
               {busy ? <LoaderCircle className="animate-spin" /> : <Check />}
@@ -426,7 +493,7 @@ export function BatchPage({
           {!!failures.length && (
             <Button
               variant="outline"
-              disabled={busy || storage.paused}
+              disabled={busy || storage.paused || !!batch.deleting}
               onClick={() => submit(true)}
             >
               <RefreshCw />

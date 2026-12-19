@@ -29,8 +29,6 @@ from . import (
 from .mcp_service import Filters, http_app, list_labels, list_projects, mcp
 
 log = logging.getLogger("uvicorn.error")
-# Import, expiry and manual deletion all change the same immutable log pieces.
-log_writer = threading.Lock()
 
 
 def dashboards():
@@ -58,27 +56,52 @@ def dashboards():
         res.raise_for_status()
 
 
+def prepare_index():
+    index.initialize()
+    ledger.synchronize()
+    ledger.restore_deliveries()
+    index.restore_analysis()
+
+
 def background(stop):
-    configured = False
-    dash_retry = clean_at = reclaim_at = 0
+    # Only this worker changes pieces and the index. HTTP requests just persist
+    # selections, so a slow import or segment merge cannot block the web UI.
+    configured = ready = False
+    dash_retry = clean_at = reclaim_at = import_at = 0
     while not stop.is_set():
         try:
-            if not configured and time.monotonic() >= dash_retry:
+            if deletion.resume():
+                reclaim_at = 0
+                continue
+            now = time.monotonic()
+            if not ready:
+                if (
+                    index.client.head("/" + index.INDEX, timeout=5).status_code == 200
+                    and index.read_only()
+                ):
+                    stop.wait(2)
+                    continue
+                prepare_index()
+                ready = True
+            if not configured and now >= dash_retry:
                 try:
                     dashboards()
                     configured = True
                 except httpx.HTTPError:
-                    dash_retry = time.monotonic() + 15
-            with log_writer:
-                deletion.resume()
-                if time.monotonic() >= clean_at:
-                    ledger.cleanup()
-                    clean_at = time.monotonic() + 120
-                if ledger.work_one():
+                    dash_retry = now + 15
+            if now >= clean_at:
+                clean_at = now + 120
+                ledger.cleanup()
+            if now >= import_at:
+                if ledger.work_one(can_start=storage.can_import):
                     continue
-                if time.monotonic() >= reclaim_at:
-                    reclaim_at = time.monotonic() + 30
-                    reclaim.run()
+                import_at = now + 1
+            if now >= reclaim_at:
+                reclaim_at = now + 30
+                reclaim.compact_ledger()
+                reclaim.run()
+        except deletion.BatchBusy:
+            stop.wait(3)
         except Exception:
             log.exception("导入服务等待依赖恢复")
             stop.wait(3)
@@ -88,13 +111,8 @@ def background(stop):
 @asynccontextmanager
 async def lifespan(app):
     s.setup()
-    # Do not serve partial tag counts or advertise readiness during index recovery.
-    await asyncio.to_thread(index.initialize)
-    await asyncio.to_thread(ledger.synchronize)
-    await asyncio.to_thread(deletion.resume)
     await asyncio.to_thread(archive.cleanup_inputs, startup=True)
-    await asyncio.to_thread(ledger.restore_deliveries)
-    await asyncio.to_thread(index.restore_analysis)
+    # The cleanup endpoints must also boot during a flood-stage write block.
     stop = threading.Event()
     worker = threading.Thread(target=background, args=(stop,), daemon=True)
     worker.start()
@@ -141,7 +159,11 @@ def health():
 
 @app.get("/api/storage")
 def storage_status():
-    return {**storage.status(), "index_reclaim": reclaim.pending()}
+    return {
+        **storage.status(),
+        "index_reclaim": reclaim.pending(),
+        "usage": storage.project_usage(),
+    }
 
 
 @app.exception_handler(storage.InsufficientSpace)
@@ -278,25 +300,49 @@ def history(before: str = "", limit: int = 50):
         return ledger.batch_page(db, before, max(1, min(limit, 100)))
 
 
-@app.delete("/api/batches/{bid}")
-def delete_batch(bid: str):
+class CleanupRequest(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=2000)
+    cancel_pending: bool = False
+
+
+def queue_cleanup(ids, *, file_id=None, cancel_pending=False):
     try:
-        with log_writer:
-            if not deletion.delete_batch(bid):
-                raise HTTPException(404, "批次不存在或已删除")
+        deletion.enqueue(ids, file_id=file_id, cancel_pending=cancel_pending)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
     except deletion.BatchBusy as exc:
         raise HTTPException(409, str(exc)) from exc
-    except (httpx.HTTPError, RuntimeError, OSError) as exc:
-        log.exception("批次清理中断")
-        raise HTTPException(503, "清理尚未完成，后台将自动重试，请稍后刷新") from exc
-    return {"deleted": bid}
+    return {"queued": ids}
+
+
+@app.get("/api/cleanup")
+def cleanup_status():
+    return deletion.status()
+
+
+@app.post("/api/cleanup", status_code=202)
+def cleanup_selected(req: CleanupRequest):
+    return queue_cleanup(req.ids, cancel_pending=req.cancel_pending)
+
+
+@app.delete("/api/batches/{bid}", status_code=202)
+def delete_batch(bid: str, cancel_pending: bool = False):
+    return queue_cleanup([bid], cancel_pending=cancel_pending)
+
+
+@app.delete("/api/batches/{bid}/files/{fid}", status_code=202)
+def delete_file(bid: str, fid: str, cancel_pending: bool = False):
+    return queue_cleanup([bid], file_id=fid, cancel_pending=cancel_pending)
 
 
 @app.get("/api/batches/{bid}")
 def batch(bid: str):
     with s.database() as db:
+        db.execute("BEGIN")
         row = db.execute(
-            """SELECT b.id, b.created, b.project project_key, COALESCE(p.name, b.project) project
+            """SELECT b.id, b.created, b.project project_key, COALESCE(p.name, b.project) project,
+               b.id IN (SELECT batch FROM cleanup_batches) deleting,
+               b.id IN (SELECT batch FROM batch_deletions) deleting_all
                FROM batches b LEFT JOIN projects p ON p.project_key=b.project
                WHERE b.id=?""",
             (bid,),
@@ -311,13 +357,16 @@ def batch(bid: str):
         files = [
             dict(f)
             for f in db.execute(
-                "SELECT * FROM files WHERE batch=? ORDER BY rowid", (bid,)
+                """SELECT *, id IN (SELECT file_id FROM file_deletions) deleting
+                   FROM files WHERE batch=? ORDER BY rowid""",
+                (bid,),
             )
         ]
     for f in files:
         f["tags"] = json.loads(f["tags"])
     return {
         **dict(row),
+        "cleanup_phase": deletion.phase if row["deleting"] else None,
         "reused_archives": reused,
         "files": files,
         "summary": dict(Counter(f["kind"] or f["status"] for f in files)),
@@ -340,7 +389,7 @@ def confirm(bid: str, items: list[Assignment]):
             r[0]
             for r in db.execute(
                 """SELECT id FROM files WHERE batch=? AND status='preview'
-                   AND batch NOT IN (SELECT batch FROM batch_deletions)""",
+                   AND batch NOT IN (SELECT batch FROM cleanup_batches)""",
                 (bid,),
             )
         }
@@ -377,7 +426,7 @@ def retry(bid: str, file_id: str | None = None):
     with s.database() as db:
         count = db.execute(
             """UPDATE files SET status='queued',error='' WHERE batch=? AND status='failed'
-               AND batch NOT IN (SELECT batch FROM batch_deletions)
+               AND batch NOT IN (SELECT batch FROM cleanup_batches)
                AND (? IS NULL OR id=?)""",
             (bid, file_id, file_id),
         ).rowcount

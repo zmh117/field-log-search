@@ -2,6 +2,8 @@ export type Groups = Record<string, string[]>;
 export type Fields = Record<string, string>;
 export type Batch = {
   id: string;
+  deleting: boolean;
+  deleting_all: boolean;
   project: string;
   project_key: string;
   created: number;
@@ -14,6 +16,7 @@ export type Summary = Batch & {
 };
 export type LogFile = {
   id: string;
+  deleting: boolean;
   path: string;
   instance: string;
   size: number;
@@ -24,7 +27,11 @@ export type LogFile = {
   kind: string;
   status: "preview" | "queued" | "publishing" | "done" | "failed" | "rejected";
 };
-export type Detail = Batch & { files: LogFile[]; reused_archives: number };
+export type Detail = Batch & {
+  files: LogFile[];
+  reused_archives: number;
+  cleanup_phase: string | null;
+};
 export type Hit = {
   wo_code?: string;
   task_id?: string;

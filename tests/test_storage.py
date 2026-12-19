@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from app import deletion, index, reclaim, settings as s
+from app import deletion, index, ledger, reclaim, settings as s, storage
 from app.main import app
 
 
@@ -66,12 +66,44 @@ class StorageTests(unittest.TestCase):
         self.node["available_in_bytes"] = 50000
         upload().raise_for_status()
 
+    def test_paused_queue_can_be_deleted_even_if_search_goes_offline(self):
+        response = self.client.post(
+            "/api/batches",
+            data={"project": next(iter(s.projects()))},
+            files=[("files", ("first.log", b"a")), ("files", ("next.log", b"b"))],
+        )
+        path = "/api/batches/" + response.raise_for_status().json()["id"]
+        files = self.client.get(path).json()["files"]
+        self.client.post(
+            path + "/confirm", json=[{"id": f["id"]} for f in files]
+        ).raise_for_status()
+        self.node["available_in_bytes"] = 4000
+        self.assertFalse(ledger.work_one(can_start=storage.can_import))
+        with patch.object(index, "request", side_effect=AssertionError("离线")):
+            target = path + "/files/" + files[0]["id"] + "?cancel_pending=true"
+            self.assertEqual(self.client.delete(target).status_code, 202)
+            deletion.resume()
+            remaining = self.client.get(path).json()["files"]
+            self.assertEqual([f["id"] for f in remaining], [files[1]["id"]])
+            self.assertEqual(remaining[0]["status"], "queued")
+            self.assertEqual(
+                self.client.delete(path + "?cancel_pending=true").status_code, 202
+            )
+            deletion.resume()
+            self.assertFalse(list((s.DATA / "incoming").iterdir()))
+            self.assertEqual(self.client.get("/api/batches").json(), [])
+
     def test_volume_usage_separate_from_project_bytes(self):
         self.disk.free = 19000
         (s.DATA / "pieces" / "a").write_bytes(b"log")
         (s.DATA / "incoming" / "pack").write_bytes(b"abcd")
-        with patch("app.storage.search_disks", return_value=[]), patch.object(
-            index, "request", return_value={"_all": {"total": {"store": {"size_in_bytes": 247}}}}
+        with (
+            patch("app.storage.search_disks", return_value=[]),
+            patch.object(
+                index,
+                "request",
+                return_value={"_all": {"total": {"store": {"size_in_bytes": 247}}}},
+            ),
         ):
             state = self.client.get("/api/storage").raise_for_status().json()
         self.assertEqual(state["used_percent"], 81)
@@ -94,7 +126,9 @@ class StorageTests(unittest.TestCase):
         reclaim.compact_ledger()
         self.assertLess(dbfile.stat().st_size, before // 2)
         with s.database() as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM projects").fetchone()[0], projects)
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM projects").fetchone()[0], projects
+            )
 
     def test_expansion_would_exceed_stop_threshold_rolls_back_entire_batch(self):
         self.disk.free = 12000

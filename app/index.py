@@ -99,6 +99,19 @@ DELIVERIES = {
 }
 
 
+def read_only():
+    info = request(
+        "GET",
+        f"/{INDEX}/_settings/index.blocks.*?flat_settings=true",
+        timeout=5,
+    )
+    settings = info.get(INDEX, {}).get("settings", {})
+    return any(
+        str(settings.get("index.blocks." + key)).lower() == "true"
+        for key in ("read_only_allow_delete", "read_only", "write")
+    )
+
+
 def initialize():
     # Even a small batch can account for most bytes in a shared segment.
     expunge = {"index.merge.policy.expunge_deletes_allowed": 0}

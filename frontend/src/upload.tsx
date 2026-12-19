@@ -293,6 +293,7 @@ export function Upload({ preview, storage }: Props) {
         </div>
       </Card>
       <HistoryList
+        paused={storage.paused}
         recent
         refreshStorage={storage.refresh}
         projectNames={

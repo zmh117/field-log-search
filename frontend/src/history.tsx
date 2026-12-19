@@ -6,6 +6,7 @@ import {
   History,
   Inbox,
   LoaderCircle,
+  Trash2,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -20,16 +21,18 @@ import {
 } from "@/components/ui/table";
 import { api, formatTime, message, type Summary } from "@/lib/api";
 import { Busy, CopyId, Warning } from "./shared";
-import { DeleteBatch } from "./delete-batch";
+import { cleanupText, DeleteDialog } from "./delete-batch";
 
-export function Status({ row }: { row: Summary }) {
-  const [type, text] = row.pending
-    ? ["wait", "待确认"]
-    : row.done + row.failed < row.files
-      ? ["info", "导入中"]
-      : row.failed
-        ? ["error", row.done ? "部分失败" : "失败"]
-        : ["ok", "已完成"];
+function Status({ row, paused }: { row: Summary; paused: boolean }) {
+  const [type, text] = row.deleting
+    ? ["wait", "清理中"]
+    : row.pending
+      ? ["wait", "待确认"]
+      : row.done + row.failed < row.files
+        ? ["info", paused ? "导入已暂停" : "导入中"]
+        : row.failed
+          ? ["error", row.done ? "部分失败" : "失败"]
+          : ["ok", "已完成"];
   return (
     <Badge className={"status " + type}>
       <i />
@@ -39,10 +42,12 @@ export function Status({ row }: { row: Summary }) {
 }
 export function HistoryList({
   recent = false,
+  paused,
   projectNames,
   refreshStorage,
 }: {
   recent?: boolean;
+  paused: boolean;
   projectNames?: Map<string, string>;
   refreshStorage: () => void;
 }) {
@@ -50,7 +55,14 @@ export function HistoryList({
   const [more, setMore] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(true);
-  const [deleted, setDeleted] = useState("");
+  const [selected, setSelected] = useState<string[]>([]);
+  const [confirm, setConfirm] = useState<Summary[]>([]);
+  const [phase, setPhase] = useState("");
+  const [finished, setFinished] = useState(false);
+  const available = rows.filter((r) => !r.deleting_all);
+  const chosen = available.filter((r) => selected.includes(r.id));
+  const pending = rows.filter((r) => r.deleting);
+
   const load = useCallback(
     async (before = "") => {
       setBusy(true);
@@ -75,8 +87,58 @@ export function HistoryList({
   useEffect(() => {
     void load();
   }, [load]);
+  useEffect(() => {
+    const ids = rows.filter((r) => r.deleting).map((r) => r.id);
+    if (!ids.length) return;
+    let stopped = false;
+    let timer: number;
+    async function poll() {
+      try {
+        const progress = await api<{ batches: string[]; phase: string }>(
+          "cleanup",
+          { cache: "no-store" },
+        );
+        if (stopped) return;
+        setPhase(progress.phase);
+        if (ids.some((id) => !progress.batches.includes(id))) {
+          setFinished(true);
+          refreshStorage();
+          await load();
+        }
+      } catch {
+        if (!stopped) setPhase("retry");
+      }
+      if (!stopped) timer = window.setTimeout(poll, 1800);
+    }
+    void poll();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [rows, load, refreshStorage]);
   return (
     <Card className="history-card">
+      {confirm.length > 0 && (
+        <DeleteDialog
+          batches={confirm}
+          onClose={() => setConfirm([])}
+          onQueued={() => {
+            const ids = new Set(confirm.map((b) => b.id));
+            setRows((prev) =>
+              prev.map((r) =>
+                ids.has(r.id)
+                  ? { ...r, deleting: true, deleting_all: true }
+                  : r,
+              ),
+            );
+            setConfirm([]);
+            setSelected((prev) => prev.filter((id) => !ids.has(id)));
+            setPhase("queued");
+            setFinished(false);
+            refreshStorage();
+          }}
+        />
+      )}
       {recent && (
         <div className="section-line">
           <h2>
@@ -96,13 +158,51 @@ export function HistoryList({
           <Warning text={error} />
         </div>
       )}
-      {deleted && (
+      {!recent && rows.length > 0 && (
+        <div className="section-line flex-wrap gap-2">
+          <label className="flex cursor-pointer items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              className="size-4 accent-primary"
+              checked={
+                available.length > 0 && chosen.length === available.length
+              }
+              disabled={!available.length}
+              onChange={(e) =>
+                setSelected(e.target.checked ? available.map((r) => r.id) : [])
+              }
+            />
+            全选已加载批次
+          </label>
+          <Button
+            size="sm"
+            variant="outline"
+            className="text-red-700 hover:bg-red-50"
+            disabled={!chosen.length}
+            onClick={() => setConfirm(chosen)}
+          >
+            <Trash2 />
+            删除所选{chosen.length > 0 && "（" + chosen.length + "）"}
+          </Button>
+        </div>
+      )}
+      {pending.length > 0 ? (
         <p
           role="status"
-          className="bg-emerald-50 px-6 py-3 text-sm text-emerald-800"
+          className="flex items-center gap-2 bg-amber-50 px-6 py-3 text-sm text-amber-900"
         >
-          已删除批次 {deleted.slice(0, 12)} 及其独占的日志和索引。
+          <LoaderCircle className="size-4 shrink-0 animate-spin" />
+          {pending.length} 批正在清理 · {cleanupText(phase)}
         </p>
+      ) : (
+        finished && (
+          <p
+            role="status"
+            className="bg-emerald-50 px-6 py-3 text-sm text-emerald-800"
+          >
+            所选日志和独占索引已清理。
+          </p>
+        )
       )}
       {!rows.length ? (
         busy ? (
@@ -127,15 +227,38 @@ export function HistoryList({
           </TableHeader>
           <TableBody>
             {rows.map((r) => (
-              <TableRow key={r.id}>
+              <TableRow
+                key={r.id}
+                data-state={selected.includes(r.id) ? "selected" : undefined}
+              >
                 <TableCell>
-                  <span className="project-name">
-                    <FolderClosed />
-                    {projectNames?.get(r.project_key) ?? r.project}
-                  </span>
-                  <span className="compact-time">
-                    {formatTime(r.created).slice(5)}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    {!recent && (
+                      <input
+                        type="checkbox"
+                        aria-label={"选择批次 " + r.id}
+                        className="size-4 shrink-0 accent-primary"
+                        checked={selected.includes(r.id)}
+                        disabled={!!r.deleting_all}
+                        onChange={(e) =>
+                          setSelected(
+                            e.target.checked
+                              ? [...selected, r.id]
+                              : selected.filter((id) => id !== r.id),
+                          )
+                        }
+                      />
+                    )}
+                    <div>
+                      <span className="project-name">
+                        {recent && <FolderClosed />}
+                        {projectNames?.get(r.project_key) ?? r.project}
+                      </span>
+                      <span className="compact-time">
+                        {formatTime(r.created).slice(5)}
+                      </span>
+                    </div>
+                  </div>
                 </TableCell>
                 <TableCell>
                   <CopyId value={r.id} />
@@ -148,7 +271,7 @@ export function HistoryList({
                   {formatTime(r.created)}
                 </TableCell>
                 <TableCell>
-                  <Status row={r} />
+                  <Status row={r} paused={paused} />
                 </TableCell>
                 <TableCell>
                   <div className="flex items-center justify-end gap-2 max-sm:gap-0">
@@ -159,23 +282,27 @@ export function HistoryList({
                       查看详情
                       <ChevronRight />
                     </a>
-                    <DeleteBatch
-                      compact
-                      batch={{
-                        ...r,
-                        project: projectNames?.get(r.project_key) ?? r.project,
-                      }}
-                      count={r.files}
-                      disabled={busy || r.done + r.pending + r.failed < r.files}
-                      onDeleted={() => {
-                        setDeleted(r.id);
-                        setRows((prev) =>
-                          prev.filter((row) => row.id !== r.id),
-                        );
-                        if (recent || rows.length === 1) void load();
-                        refreshStorage();
-                      }}
-                    />
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="text-red-700 hover:bg-red-50 hover:text-red-800"
+                      disabled={!!r.deleting_all}
+                      aria-label={
+                        "删除日志，" + r.project + "，批次 " + r.id.slice(0, 12)
+                      }
+                      onClick={() =>
+                        setConfirm([
+                          {
+                            ...r,
+                            project:
+                              projectNames?.get(r.project_key) ?? r.project,
+                          },
+                        ])
+                      }
+                    >
+                      <Trash2 />
+                      <span className="max-sm:sr-only">删除</span>
+                    </Button>
                   </div>
                 </TableCell>
               </TableRow>

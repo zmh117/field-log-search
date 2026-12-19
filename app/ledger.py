@@ -241,14 +241,6 @@ def ingest(db, row, path, at, seq=1):
         "id": vid,
     }
     if size > begin:
-        target = s.DATA / "pieces" / vid
-        with path.open("rb") as f, target.with_suffix(".tmp").open("wb") as out:
-            f.seek(begin)
-            shutil.copyfileobj(f, out)
-        target.with_suffix(".tmp").replace(target)
-        db.execute(
-            "INSERT INTO pieces VALUES(:gen,:start,:stop,:line,:expiry,:id)", piece
-        )
         existing.append(piece)
     last_line = 0
     warnings = set()
@@ -258,6 +250,10 @@ def ingest(db, row, path, at, seq=1):
     starts = [p["start"] for p in existing]
 
     # Only the last pre-existing record can grow across the previous byte boundary.
+    # Keep the ledger writable for cleanup requests during slow bulk indexing.
+    db.execute("CREATE TEMP TABLE IF NOT EXISTS new_anchors(line INTEGER, pos INTEGER)")
+    db.execute("DELETE FROM new_anchors")
+
     def ops():
         nonlocal last_line
         with path.open("rb") as f:
@@ -268,9 +264,7 @@ def ingest(db, row, path, at, seq=1):
                     continue
                 if start < begin < end:
                     index.supersede(gen, start, seq)
-                db.execute(
-                    "INSERT OR IGNORE INTO anchors VALUES(?,?,?)", (gen, line, start)
-                )
+                db.execute("INSERT INTO new_anchors VALUES(?,?)", (line, start))
                 stamp = None
                 if head:
                     try:
@@ -341,6 +335,19 @@ def ingest(db, row, path, at, seq=1):
         # Retries may have written the same IDs. Stored immutable start offsets keep them stable.
 
     index.bulk(ops())
+    if size > begin:
+        # A failed bulk write must not leave a second copy of a queued file.
+        target = s.DATA / "pieces" / vid
+        with path.open("rb") as f, target.with_suffix(".tmp").open("wb") as out:
+            f.seek(begin)
+            shutil.copyfileobj(f, out)
+        target.with_suffix(".tmp").replace(target)
+        db.execute(
+            "INSERT INTO pieces VALUES(:gen,:start,:stop,:line,:expiry,:id)", piece
+        )
+    db.execute(
+        "INSERT OR IGNORE INTO anchors SELECT ?, line, pos FROM new_anchors", (gen,)
+    )
     db.execute(
         "INSERT INTO versions VALUES(?,?,?,?,?,?,?)",
         (vid, origin, gen, size, sha, last_line, at.timestamp()),
@@ -390,17 +397,25 @@ def prepare_archive(db, row, path):
     archive.materialize(rows, wanted)
 
 
-def work_one():
+def work_one(can_start=None):
     synchronize()
     with s.database() as db:
         row = db.execute("""SELECT f.*,b.project,a.pack_id,a.log_digest
                           FROM files f JOIN batches b ON b.id=f.batch
                           LEFT JOIN archive_inputs a ON a.file_id=f.id
-                          WHERE status='queued' ORDER BY f.rowid LIMIT 1""").fetchone()
-        if not row:
+                          WHERE status='queued' AND f.batch NOT IN (SELECT batch FROM cleanup_batches)
+                          ORDER BY f.rowid LIMIT 1""").fetchone()
+        if not row or (can_start and not can_start()):
             return False
-        seq = db.execute("SELECT committed+1 FROM publication").fetchone()[0]
-        db.execute("UPDATE publication SET preparing=?", (seq,))
+        # The capacity check does network I/O. Honor deletions submitted during it.
+        claimed = db.execute(
+            """UPDATE publication SET preparing=committed+1
+               WHERE NOT EXISTS (SELECT 1 FROM cleanup_batches)
+               RETURNING preparing"""
+        ).fetchone()
+        if not claimed:
+            return False
+        seq = claimed[0]
     path = s.DATA / "incoming" / row["id"]
     try:
         with s.database() as db:
@@ -484,7 +499,11 @@ def read_raw(version, line=1, count=20, offset=None, at=None, *, byte_limit=None
             continue
         if pos == p["start"]:
             n = p["line"]
-        with (s.DATA / "pieces" / p["id"]).open("rb") as f:
+        try:
+            stream = (s.DATA / "pieces" / p["id"]).open("rb")
+        except FileNotFoundError:
+            raise LookupError("原文已清理或过期") from None
+        with stream as f:
             f.seek(pos - p["start"])
             while pos < p["stop"]:
                 if n >= limit_line or len(result) >= budget:
@@ -569,6 +588,8 @@ def batch_page(db, before, limit, project="", match="", file_args=()):
     where = "WHERE " + " AND ".join(conditions) if conditions else ""
     rows = db.execute(
         f"""SELECT b.id, b.project project_key, COALESCE(p.name, b.project) project, b.created,
+                 b.id IN (SELECT batch FROM cleanup_batches) deleting,
+                 b.id IN (SELECT batch FROM batch_deletions) deleting_all,
                  count(f.id) files, SUM(f.status='done') done,
                  SUM(f.status IN ('failed','rejected')) failed,
                  SUM(f.status='preview') pending
